@@ -1,26 +1,31 @@
 namespace freeski
 
-/// Steers down the fall line in wide turns with a jump now and then.
-fn weave(mut g: Game, i: u64) {
+/// How far from the fall line the riders swing, in radians: one in slow, wide turns and one nearly straight and fast.
+const SWINGS: [f32; 2] = [0.8, 0.25]
+
+/// Steers down the fall line in turns with a jump now and then.
+fn weave(mut g: Game, i: u64, swing: f32) {
     let n = g.mountain.normal(g.ride.pos.x, g.ride.pos.y)
-    let swing = 0.8 * std.f32.sin(i.to_f32() * 0.0083333 * 1.6)
-    let off = freeski.space.wrap(std.f32.atan2(n.x, n.y) + swing - g.ride.heading)
-    g.controls = freeski.ride.Controls { right: off > 0.12, left: off < -0.12, jump: i % 480 < 8, brake: g.ride.airborne }
+    let astray = swing * std.f32.sin(i.to_f32() * 0.0083333 * 1.6)
+    let off = freeski.space.wrap(std.f32.atan2(n.x, n.y) + astray - g.ride.heading)
+    g.controls = freeski.ride.Controls { right: off > 0.12, left: off < -0.12, jump: i % 480 < 8, brake: g.ride.airborne || i % 960 > 860 }
 }
 
 test "the camera sees the skier from over the snow on every drop" {
     let g = Game.new()
-    for drop in 0..DROPS.len() {
-        g.start(drop)
-        for i in 0..3600u64 {
-            weave(mut g, i)
-            g.advance(freeski.ride.DT)
-            assert g.eye.z > g.mountain.height(g.eye.x, g.eye.y) + 1.0
-            let to = g.ride.pos.add(freeski.space.v3(0.0, 0.0, 1.0))
-            if g.eye.z > g.mountain.height(g.eye.x, g.eye.y) + 14.0 { continue }
-            for k in 1..10u64 {
-                let p = g.eye.toward(to, k.to_f32() / 10.0)
-                assert p.z > g.mountain.height(p.x, p.y) - 0.01
+    for swing in SWINGS {
+        for drop in 0..DROPS.len() {
+            g.start(drop)
+            for i in 0..3600u64 {
+                weave(mut g, i, swing)
+                g.advance(freeski.ride.DT)
+                assert g.eye.z > g.mountain.height(g.eye.x, g.eye.y) + 1.0
+                let to = g.ride.pos.add(freeski.space.v3(0.0, 0.0, 1.0))
+                if g.eye.z > g.mountain.height(g.eye.x, g.eye.y) + 14.0 { continue }
+                for k in 1..10u64 {
+                    let p = g.eye.toward(to, k.to_f32() / 10.0)
+                    assert p.z > g.mountain.height(p.x, p.y) - 0.01
+                }
             }
         }
     }
@@ -29,30 +34,32 @@ test "the camera sees the skier from over the snow on every drop" {
 test "the camera neither lurches nor loses the skier at take-off and landing" {
     let g = Game.new()
     let (worst, wide, high, low, far, near) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 100.0f32)
-    for drop in 0..DROPS.len() {
-        g.start(drop)
-        let was = g.eye.sub(g.ride.pos)
-        let speed: f32 = 0.0
-        for i in 0..3600u64 {
-            weave(mut g, i)
-            g.advance(freeski.ride.DT)
-            let at = g.eye.sub(g.ride.pos)
-            let now = at.sub(was).length() / freeski.ride.DT
-            worst = std.f32.max(worst, std.f32.abs(now - speed))
-            was = at
-            speed = now
-            let cam = g.camera(1200.0, 750.0)
-            let q = cam.view(g.ride.pos.add(freeski.space.v3(0.0, 0.0, 0.9)))
-            wide = std.f32.max(wide, std.f32.abs(q.x / q.z * cam.focal / 600.0))
-            high = std.f32.max(high, q.y / q.z * cam.focal / 375.0)
-            low = std.f32.min(low, q.y / q.z * cam.focal / 375.0)
-            far = std.f32.max(far, q.z)
-            near = std.f32.min(near, q.z)
+    for swing in SWINGS {
+        for drop in 0..DROPS.len() {
+            g.start(drop)
+            let was = g.eye.sub(g.ride.pos)
+            let speed: f32 = 0.0
+            for i in 0..3600u64 {
+                weave(mut g, i, swing)
+                g.advance(freeski.ride.DT)
+                let at = g.eye.sub(g.ride.pos)
+                let now = at.sub(was).length() / freeski.ride.DT
+                worst = std.f32.max(worst, std.f32.abs(now - speed))
+                was = at
+                speed = now
+                let cam = g.camera(1200.0, 750.0)
+                let q = cam.view(g.ride.pos.add(freeski.space.v3(0.0, 0.0, 0.9)))
+                wide = std.f32.max(wide, std.f32.abs(q.x / q.z * cam.focal / 600.0))
+                high = std.f32.max(high, q.y / q.z * cam.focal / 375.0)
+                low = std.f32.min(low, q.y / q.z * cam.focal / 375.0)
+                far = std.f32.max(far, q.z)
+                near = std.f32.min(near, q.z)
+            }
         }
     }
     assert worst < 40.0
     assert wide < 0.1 && high < 0.1 && low > -0.6
-    assert near > 5.0 && far < 10.0
+    assert near > 3.0 && far < 8.0
 }
 
 test "the camera follows the travel and not the spinning body" {
@@ -67,11 +74,212 @@ test "the camera follows the travel and not the spinning body" {
     assert std.f32.abs(freeski.space.wrap(g.chase.course - before)) < 0.01
 }
 
-test "the view widens with speed" {
-    let g = Game.new()
-    let slow = g.camera(1200.0, 750.0).focal
-    g.ride.vel = freeski.space.v3(0.0, 30.0, 0.0)
+/// Puts the skier at rest or at a steady speed straight down from the start of a piste, `metres` along it.
+fn cruise(mut g: Game, drop: u64, metres: f32, speed: f32) {
+    g.start(drop)
+    let flat = freeski.space.compass(g.ride.heading)
+    let at = g.ride.pos.add(flat.times(metres))
+    g.ride.pos = g.mountain.at(at.x, at.y)
+    let n = g.mountain.normal(at.x, at.y)
+    g.ride.vel = flat.sub(n.times(flat.dot(n))).unit().times(speed)
     g.follow(1000.0)
-    let quick = g.camera(1200.0, 750.0).focal
-    assert quick < slow * 0.9 && quick > slow * 0.8
+}
+
+/// Rides straight on over the snow for one step at a steady speed.
+fn coast(mut g: Game, speed: f32) {
+    let was = g.ride.pos
+    let at = was.add(freeski.space.compass(g.ride.heading).times(speed * freeski.ride.DT))
+    g.ride.pos = g.mountain.at(at.x, at.y)
+    g.ride.vel = g.ride.pos.sub(was).unit().times(speed)
+    g.ride.time += freeski.ride.DT
+    g.follow(freeski.ride.DT)
+}
+
+fn away(g: Game) -> f32 { std.f32.hypot(g.eye.x - g.ride.pos.x, g.eye.y - g.ride.pos.y) }
+
+fn over_snow(g: Game) -> f32 { g.eye.z - g.mountain.height(g.eye.x, g.eye.y) }
+
+test "the camera comes closer and lower and sees wider with speed" {
+    let g = Game.new()
+    for drop in [0u64, 1, 3, 5] {
+        let (back, high, focal) = (100.0f32, 100.0f32, 10000.0f32)
+        for kmh in [0.0f32, 30.0, 50.0, 90.0] {
+            cruise(mut g, drop, 60.0, kmh / 3.6)
+            let lens = g.camera(1200.0, 750.0).focal
+            assert away(g) < back && over_snow(g) < high + 0.02 && lens < focal
+            back = away(g)
+            high = over_snow(g)
+            focal = lens
+            if kmh == 0.0 { assert std.f32.abs(back - 5.6) < 0.01 && high > 1.55 }
+            if kmh == 50.0 { assert back > 3.8 && back < 4.3 && high > 1.35 && high < 1.75 }
+        }
+        assert focal > 744.0 * 0.62 && focal < 744.0 * 0.75
+    }
+}
+
+/// How far out on the screen the farthest corner of a box around the skier is, from 0 in the middle to 1 at the edge.
+fn reach(g: Game, w: f32, h: f32) -> f32 {
+    let cam = g.camera(w, h)
+    let r = g.ride
+    let (sin, cos) = std.f32.sin_cos(r.flip)
+    let flat = freeski.space.compass(r.facing())
+    let up = freeski.space.v3(0.0, 0.0, cos).sub(flat.times(sin))
+    let ahead = flat.times(cos).add(freeski.space.v3(0.0, 0.0, sin))
+    let side = freeski.space.v3(flat.y, -flat.x, 0.0)
+    let most: f32 = 0.0
+    for k in 0..8u64 {
+        let (a, b, c) = (if k % 2 == 0 { 0.95f32 } else { -0.95 }, if k / 2 % 2 == 0 { 0.95f32 } else { -0.95 }, if k / 4 == 0 { 0.8f32 } else { -0.8 })
+        let q = cam.view(r.pos.add(freeski.space.v3(0.0, 0.0, 0.95)).add(up.times(a)).add(ahead.times(b)).add(side.times(c)))
+        if q.z < 0.5 { return 100.0 }
+        most = std.f32.max(most, std.f32.max(std.f32.abs(q.x) / w, std.f32.abs(q.y) / h) * 2.0 * cam.focal / q.z)
+    }
+    most
+}
+
+const WINDOWS: [(f32, f32); 2] = [(1200.0, 750.0), (900.0, 600.0)]
+
+test "the whole skier stays on screen in turns, tucks and jumps" {
+    let g = Game.new()
+    let most: f32 = 0.0
+    for swing in SWINGS {
+        for drop in 0..DROPS.len() {
+            g.start(drop)
+            for i in 0..3600u64 {
+                weave(mut g, i, swing)
+                g.controls.tuck = i % 1200 > 700
+                g.advance(freeski.ride.DT)
+                for (w, h) in WINDOWS { most = std.f32.max(most, reach(g, w, h)) }
+            }
+        }
+    }
+    assert most < 0.95
+}
+
+test "the whole skier stays on screen through a flip with a grab and the landing" {
+    let g = Game.new()
+    let turned: f32 = 0.0
+    let most: f32 = 0.0
+    for k in 0..g.mountain.park.len() {
+        let f = g.mountain.park[k]
+        if f.kind.is_rail() { continue }
+        let (x, y) = f.point(-f.kind.shape().ramp - 20.0, 0.0)
+        g.launch((x, y, std.f32.atan2(f.east, f.north)))
+        g.ride.vel = g.ride.vel.unit().times(14.0)
+        g.follow(1000.0)
+        for i in 0..600u64 {
+            let (along, _) = f.local(g.ride.pos.x, g.ride.pos.y)
+            let up = g.ride.airborne
+            g.controls = freeski.ride.Controls { jump: along > -4.0 && along < 0.5, brake: up && g.ride.air_time < 0.5, grab: if up && g.ride.air_time > 0.4 && g.ride.air_time < 0.9 { .Safety } else { .None } }
+            g.advance(freeski.ride.DT)
+            turned = std.f32.max(turned, g.ride.flip)
+            for (w, h) in WINDOWS { most = std.f32.max(most, reach(g, w, h)) }
+        }
+    }
+    assert turned > 6.0
+    assert most < 0.95
+}
+
+test "snow streams past the lower corners at 50 km/h" {
+    let g = Game.new()
+    let speed: f32 = 50.0 / 3.6
+    cruise(mut g, 3, 60.0, speed)
+    let sum: f32 = 0.0
+    for _ in 0..120u64 {
+        let a = g.camera(1200.0, 750.0)
+        coast(mut g, speed)
+        let b = g.camera(1200.0, 750.0)
+        let ray = a.ahead.times(a.focal).add(a.right.times(590.0)).sub(a.up.times(365.0)).unit()
+        let p = a.eye
+        while p.z > g.mountain.height(p.x, p.y) { p = p.add(ray.times(0.01)) }
+        let (q, r) = (a.view(p), b.view(p))
+        sum += std.f32.hypot(q.x / q.z * a.focal - r.x / r.z * b.focal, q.y / q.z * a.focal - r.y / r.z * b.focal)
+    }
+    assert sum / (120.0 * freeski.ride.DT) > 4500.0
+}
+
+/// The farthest the camera trembles in two seconds at a speed from a place on a piste.
+fn trembling(mut g: Game, kmh: f32) -> f32 {
+    cruise(mut g, 3, 60.0, kmh / 3.6)
+    let most: f32 = 0.0
+    for _ in 0..240u64 {
+        coast(mut g, kmh / 3.6)
+        let cam = g.camera(1200.0, 750.0)
+        assert cam.ahead == freeski.mesh.Camera.look(g.eye, g.target, 1200.0, 750.0).ahead
+        most = std.f32.max(most, cam.eye.sub(g.eye).length())
+    }
+    most
+}
+
+test "the camera trembles more with speed but never much, and never when slow" {
+    let g = Game.new()
+    assert trembling(mut g, 15.0) == 0.0
+    let (slow, usual, fast) = (trembling(mut g, 30.0), trembling(mut g, 50.0), trembling(mut g, 90.0))
+    assert slow < usual && usual < fast && fast < 0.03
+    // The nearest snow in view is about two metres from the eye.
+    let degrees = std.f32.atan2(usual, 2.0) * 180.0 / std.f32.PI
+    assert degrees > 0.1 && degrees < 0.4
+}
+
+test "loose snow and rock tremble more, and the air not at all" {
+    let g = Game.new()
+    let (groomed, rough) = (0.0f32, 0.0f32)
+    for swing in SWINGS {
+        for drop in 0..DROPS.len() {
+            g.start(drop)
+            for i in 0..3600u64 {
+                weave(mut g, i, swing)
+                g.advance(freeski.ride.DT)
+                assert g.chase.tremble >= 0.0 && g.chase.tremble <= TREMBLE * (1.0 + LOOSE_TREMBLE + ROCK_TREMBLE)
+                if g.ride.airborne && g.ride.air_time > TREMBLE_FADE + 0.02 { assert g.chase.tremble == 0.0 }
+            }
+            cruise(mut g, drop, 60.0, 15.0)
+            if g.mountain.groom_at(g.ride.pos.x, g.ride.pos.y) > 0.99 { groomed = std.f32.max(groomed, g.chase.tremble) } else { rough = std.f32.max(rough, g.chase.tremble) }
+        }
+    }
+    assert groomed > 0.0 && rough > groomed
+}
+
+/// The deepest the camera is knocked down by falling onto the snow at `speed`, and what is left after a second.
+fn knocked(mut g: Game, speed: f32) -> (f32, f32) {
+    cruise(mut g, 3, 60.0, 14.0)
+    let kept = g.ride.vel
+    g.ride.airborne = true
+    g.ride.vel = kept.sub(g.mountain.normal(g.ride.pos.x, g.ride.pos.y).times(speed))
+    g.follow(freeski.ride.DT)
+    g.ride.airborne = false
+    g.ride.vel = kept
+    let most: f32 = 0.0
+    for _ in 0..120u64 {
+        g.follow(freeski.ride.DT)
+        most = std.f32.max(most, g.chase.kick)
+    }
+    (most, g.chase.kick)
+}
+
+test "a landing knocks the camera down softly by its impact" {
+    let g = Game.new()
+    let (light, _) = knocked(mut g, 1.0)
+    let (hard, left) = knocked(mut g, 7.0)
+    assert light < 0.02 && hard > light * 4.0 && hard < 0.1
+    assert left < 0.001 && left >= 0.0
+}
+
+test "the camera is the same at every frame rate" {
+    let g = Game.new()
+    let seen: Vec<freeski.mesh.Camera> = []
+    for steps in [1u64, 2, 4, 5] {
+        g.start(5)
+        for i in 0..1200 / steps {
+            g.controls.right = i * steps % 400 < 60
+            g.controls.jump = i * steps % 400 >= 200 && i * steps % 400 < 240
+            g.owed = freeski.ride.DT * 0.5
+            g.advance(freeski.ride.DT * steps.to_f32())
+        }
+        seen.push(g.camera(1200.0, 750.0))
+    }
+    for cam in seen {
+        assert cam.eye.sub(seen[0].eye).length() < 0.001
+        assert cam.right.sub(seen[0].right).length() < 0.0001
+        assert std.f32.abs(cam.focal - seen[0].focal) < 0.01
+    }
 }
