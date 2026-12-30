@@ -33,3 +33,58 @@ test "the middle line of every run turns without breaks" {
         }
     }
 }
+
+test "marks in the snow keep their places while the camera moves" {
+    let eye = freeski.space.v3(1590.0, 2714.0, 990.0)
+    let ahead = freeski.space.v3(0.2, -10.0, -1.0)
+    let first = spots(freeski.mesh.Camera.look(eye, eye.add(ahead), 1200.0, 750.0), 0.62, 25.0, 0.5, 120)
+    let on = eye.add(freeski.space.v3(0.01, -0.3, -0.03))
+    let next = spots(freeski.mesh.Camera.look(on, on.add(ahead), 1200.0, 750.0), 0.62, 25.0, 0.5, 120)
+    let kept: u64 = 0
+    for a in first { for b in next { if a.i == b.i && a.j == b.j { assert a.x == b.x && a.y == b.y; kept += 1 } } }
+    assert first.len() > 100 && kept * 20 > first.len() * 18
+}
+
+test "thin marks fade instead of shrinking below a pixel" {
+    let cam = freeski.mesh.Camera.look(freeski.space.V3 {}, freeski.space.v3(0.0, 1.0, 0.0), 1200.0, 750.0)
+    let before: f32 = 1.1
+    for k in 1..12u64 {
+        let away = k.to_f32() * 3.0
+        let (width, solid) = fine(cam, away, 0.004)
+        assert width * cam.focal / away > 1.1
+        assert solid < before && solid > 0.0
+        before = solid
+    }
+}
+
+test "tracks of other skiers stay on the piste and turn gently" {
+    for run in 0..runs().len() {
+        for skier in 0..TRACKS {
+            for k in 0..600u64 {
+                let along = k.to_f32() * 2.0
+                let off = weave(run, skier, along).0
+                assert std.f32.abs(off) < COMB_FULL
+                assert std.f32.abs(weave(run, skier, along + 0.5).0 - off) < 0.65
+            }
+        }
+    }
+}
+
+test "distance along a run never goes backwards" {
+    for line in runs() {
+        let (x, y) = line[line.len() / 2]
+        let spine = ribs(line, freeski.space.v3(x, y, 0.0))
+        for i in 1..spine.len() { assert spine[i].along >= spine[i - 1].along - 0.001 }
+    }
+}
+
+test "a run that bends right has a positive bend on its ribs" {
+    let line: [(f32, f32); 3] = [(1000.0, 1000.0), (1000.0, 1040.0), (1040.0, 1040.0)]
+    let spine = ribs(line, freeski.space.v3(1000.0, 1040.0, 0.0))
+    let sharpest: f32 = 0.0
+    for r in spine {
+        assert r.bend > -0.001
+        sharpest = std.f32.max(sharpest, r.bend)
+    }
+    assert sharpest > 0.03
+}

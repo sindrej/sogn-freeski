@@ -8,3 +8,10 @@ test "tracks and spray stay bounded and follow the skier" {
     assert held(g.trail) <= 200
     assert held(g.trail) > 0
 }
+
+test "skis whirl up more snow at speed and in loose snow" {
+    assert wake(4.0, 1.0) == 0.0
+    assert wake(20.0, 0.0) > wake(12.0, 0.0)
+    assert wake(15.0, 1.0) > wake(15.0, 0.0)
+    assert wake(30.0, 1.0) <= MOST
+}

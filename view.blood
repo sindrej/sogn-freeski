@@ -49,6 +49,7 @@ pub fn frame(g: Game, w: f32, h: f32) -> Vec<ui.engine.TriInst> {
     freeski.forest.paint(mut m, g.mountain, g.scenery)
     freeski.world.paint(mut m, g.mountain, g.scenery, g.ride.time)
     freeski.trail.paint(mut m, g.mountain, g.trail, g.ride)
+    freeski.drift_snow.paint(mut m, g.mountain, g.ride)
     freeski.park.paint(mut m, g.mountain)
     if !(g.screen is .Wardrobe) { freeski.figure.paint(mut m, g.ride, g.mountain.normal(g.ride.pos.x, g.ride.pos.y), g.outfit) }
     m.sorted()
