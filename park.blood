@@ -1,0 +1,244 @@
+/// The terrain park beside Banktrekket and single kickers along the pistes.
+namespace freeski.park
+
+const REACH: f32 = 420.0
+const SIDE: f32 = 1.3
+const LANE: f32 = -52.0
+const RAIL_LANE: f32 = -38.0
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Small, Medium, Large, Rail, Box }
+
+/// A jump or rail. `x` and `y` mark the lip of a jump or the near end of a rail, and
+/// `(east, north)` is the unit vector a skier travels along it.
+@derive(Copy)
+pub struct Feature { pub kind: Kind, pub x: f32, pub y: f32, pub east: f32, pub north: f32, pub long: f32 = 0.0 }
+
+/// Lengths in metres: rise of the lip, run-up, table, landing and half the width.
+@derive(Copy)
+pub struct Shape { pub rise: f32, pub ramp: f32, pub table: f32, pub landing: f32, pub half: f32 }
+
+pub fn Kind.shape(k: Kind) -> Shape {
+    match k {
+        .Small => Shape { rise: 1.2, ramp: 7.0, table: 6.0, landing: 13.0, half: 2.6 }
+        .Medium => Shape { rise: 2.0, ramp: 9.5, table: 11.0, landing: 24.0, half: 3.2 }
+        .Large => Shape { rise: 3.1, ramp: 12.0, table: 12.0, landing: 25.0, half: 4.0 }
+        .Rail | .Box => Shape { rise: 0.0, ramp: 0.0, table: 0.0, landing: 0.0, half: 0.0 }
+    }
+}
+
+pub fn Kind.is_rail(k: Kind) -> bool { k is .Rail | .Box }
+
+/// Distance past the lip and to the right of the centre line.
+pub fn Feature.local(f: Feature, x: f32, y: f32) -> (f32, f32) {
+    let (dx, dy) = (x - f.x, y - f.y)
+    (dx * f.east + dy * f.north, dx * f.north - dy * f.east)
+}
+
+pub fn Feature.point(f: Feature, along: f32, across: f32) -> (f32, f32) {
+    (f.x + f.east * along + f.north * across, f.y + f.north * along - f.east * across)
+}
+
+/// Snow added by a jump's centre line at a distance past its lip.
+fn profile(s: Shape, along: f32) -> f32 {
+    if along <= -s.ramp || along >= s.table + s.landing { return 0.0 }
+    if along <= 0.0 {
+        let q = 1.0 + along / s.ramp
+        return s.rise * q * q
+    }
+    if along <= s.table { return s.rise }
+    let q = (along - s.table) / s.landing
+    s.rise * (1.0 - q * q * (3.0 - 2.0 * q))
+}
+
+/// Snow a feature adds at a point.
+pub fn Feature.raise(f: Feature, x: f32, y: f32) -> f32 {
+    if f.kind.is_rail() { return 0.0 }
+    let s = f.kind.shape()
+    let (along, across) = f.local(x, y)
+    let edge = (s.half + SIDE - std.f32.abs(across)) / SIDE
+    if edge <= 0.0 { 0.0 } else { profile(s, along) * std.f32.min(edge, 1.0) }
+}
+
+/// The furthest a feature stretches before and after its origin.
+pub fn Feature.span(f: Feature) -> (f32, f32) {
+    let s = f.kind.shape()
+    if f.kind.is_rail() { (0.0, f.long) } else { (-s.ramp, s.table + s.landing) }
+}
+
+/// Slope of a jump's lip relative to the hill.
+pub fn Feature.kick(f: Feature) -> f32 {
+    let s = f.kind.shape()
+    2.0 * s.rise / s.ramp
+}
+
+/// A point on the park line, `down` metres from the top of Banktrekket.
+fn lane(down: f32, across: f32) -> (f32, f32, f32, f32) {
+    let (bx, by) = freeski.data.LIFT_POINTS[6]
+    let (ax, ay) = freeski.data.LIFT_POINTS[7]
+    let l = std.f32.hypot(bx - ax, by - ay)
+    let (e, n) = ((bx - ax) / l, (by - ay) / l)
+    (ax + e * down + n * across, ay + n * down - e * across, e, n)
+}
+
+/// Start point and heading for riding the park.
+pub fn start() -> (f32, f32, f32) {
+    let (x, y, e, n) = lane(4.0, LANE)
+    (x, y, std.f32.atan2(e, n))
+}
+
+/// The ends of the groomed park lane.
+pub fn groomed_line() -> (f32, f32, f32, f32) {
+    let (ax, ay, _, _) = lane(0.0, (LANE + RAIL_LANE) * 0.5)
+    let (bx, by, _, _) = lane(425.0, (LANE + RAIL_LANE) * 0.5)
+    (ax, ay, bx, by)
+}
+
+fn in_lane(kind: Kind, down: f32, across: f32, long: f32) -> Feature {
+    let (x, y, east, north) = lane(down, across)
+    Feature { kind, x, y, east, north, long }
+}
+
+/// A jump `down` metres along a named piste and `across` metres right of its centre.
+fn beside(run_name: str, kind: Kind, down: f32, across: f32) -> Option<Feature> {
+    for run in freeski.data.RUNS {
+        if run.name != run_name { continue }
+        let left = down
+        for i in 1..run.count {
+            let (ax, ay) = freeski.data.RUN_POINTS[run.first + i - 1]
+            let (bx, by) = freeski.data.RUN_POINTS[run.first + i]
+            let l = std.f32.hypot(bx - ax, by - ay)
+            if left <= l && l > 0.0 {
+                let (e, n) = ((bx - ax) / l, (by - ay) / l)
+                return .Some(Feature { kind, x: ax + e * left + n * across, y: ay + n * left - e * across, east: e, north: n })
+            }
+            left -= l
+        }
+    }
+    .None
+}
+
+/// Every jump and rail on the mountain.
+pub fn features() -> Vec<Feature> {
+    let out: Vec<Feature> = [
+        in_lane(.Small, 60.0, LANE, 0.0),
+        in_lane(.Medium, 145.0, LANE, 0.0),
+        in_lane(.Large, 245.0, LANE, 0.0),
+        in_lane(.Box, 55.0, RAIL_LANE, 8.0),
+        in_lane(.Rail, 115.0, RAIL_LANE, 11.0),
+        in_lane(.Box, 180.0, RAIL_LANE, 14.0),
+        in_lane(.Rail, 250.0, RAIL_LANE, 18.0),
+    ]
+    for (name, kind, down, across) in [
+        ("HRN-løypa", Kind.Medium, 330.0f32, 8.0f32),
+        ("SGN-løypa", .Small, 260.0, -8.0),
+        ("Seljeflatløypa", .Medium, 300.0, 8.0),
+        ("Sætrebakkløypa", .Small, 180.0, 8.0),
+        ("Panoramaløypa", .Small, 1100.0, 8.0),
+    ] {
+        if beside(name, kind, down, across) is .Some(f) { out.push(f) }
+    }
+    move out
+}
+
+/// Height of a rail's top edge, `along` metres from its near end.
+pub fn Feature.top(f: Feature, t: freeski.terrain.Terrain, along: f32) -> f32 {
+    let (bx, by) = f.point(f.long, 0.0)
+    let (a, b) = (t.ground(f.x, f.y) + 0.45, t.ground(bx, by) + 0.65)
+    a + (b - a) * std.f32.clamp(along / f.long, 0.0, 1.0)
+}
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn paint(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain) {
+    for f in t.park {
+        let foot = freeski.space.v3(f.x, f.y, t.height(f.x, f.y))
+        let away = foot.sub(m.cam.eye).length()
+        if away > REACH || !m.cam.sees(foot, 50.0) { continue }
+        if f.kind.is_rail() { paint_rail(mut m, t, f) } else { paint_jump(mut m, t, f, away) }
+    }
+}
+
+fn paint_rail(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, f: Feature) {
+    let ink = if f.kind is .Box { rgb(0xff7a1a) } else { rgb(0xe0245e) }
+    let posts = (f.long / 3.5).to_u64() + 1
+    for k in 0..=posts {
+        let along = f.long * k.to_f32() / posts.to_f32()
+        let (x, y) = f.point(along, 0.0)
+        m.limb(freeski.space.v3(x, y, t.ground(x, y) - 0.2), freeski.space.v3(x, y, f.top(t, along) - 0.05), 0.05, 0.05, rgb(0x3a4356), 0.6)
+    }
+    let half: f32 = if f.kind is .Box { 0.32 } else { 0.07 }
+    let drop: f32 = if f.kind is .Box { 0.22 } else { 0.12 }
+    let steps = (f.long / 2.0).to_u64() + 1
+    for k in 0..steps {
+        let (a, b) = (f.long * k.to_f32() / steps.to_f32(), f.long * (k.to_f32() + 1.0) / steps.to_f32())
+        for side in [-1.0f32, 1.0] {
+            let (n0, n1) = (rail_point(f, t, a, side * half, 0.0), rail_point(f, t, b, side * half, 0.0))
+            let (l0, l1) = (rail_point(f, t, a, side * half, drop), rail_point(f, t, b, side * half, drop))
+            m.quad(n0, n1, l1, l0, freeski.mesh.shade(ink, freeski.space.v3(f.north * side, -f.east * side, 0.0)), 0.8)
+        }
+        m.quad(rail_point(f, t, a, -half, 0.0), rail_point(f, t, b, -half, 0.0), rail_point(f, t, b, half, 0.0), rail_point(f, t, a, half, 0.0), if f.kind is .Box { rgb(0xf4f6fa) } else { ink }, 1.0)
+    }
+}
+
+fn rail_point(f: Feature, t: freeski.terrain.Terrain, along: f32, across: f32, below: f32) -> freeski.space.V3 {
+    let (x, y) = f.point(along, across)
+    freeski.space.v3(x, y, f.top(t, along) - below)
+}
+
+/// A point on a jump's surface.
+fn on_jump(f: Feature, t: freeski.terrain.Terrain, along: f32, across: f32) -> freeski.space.V3 {
+    let (x, y) = f.point(along, across)
+    freeski.space.v3(x, y, t.ground(x, y) + f.raise(x, y) + 0.04)
+}
+
+fn paint_jump(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, f: Feature, away: f32) {
+    let s = f.kind.shape()
+    let paint = match f.kind { .Small => rgb(0x2ea8ff), .Medium => rgb(0xff2f4e), _ => rgb(0x20242e) }
+    let ramp: u64 = if away < 150.0 { 8 } else { 4 }
+    for k in 0..ramp {
+        let (a, b) = (-s.ramp * (1.0 - k.to_f32() / ramp.to_f32()), -s.ramp * (1.0 - (k.to_f32() + 1.0) / ramp.to_f32()))
+        strip(mut m, t, f, a, b)
+    }
+    for k in 0..3u64 { strip(mut m, t, f, s.table * k.to_f32() / 3.0, s.table * (k.to_f32() + 1.0) / 3.0) }
+    for k in 0..5u64 {
+        strip(mut m, t, f, s.table + s.landing * k.to_f32() / 5.0, s.table + s.landing * (k.to_f32() + 1.0) / 5.0)
+    }
+    band(mut m, t, f, -0.55, 0.0, s.half, paint)
+    band(mut m, t, f, s.table - 0.35, s.table + 0.1, s.half, paint)
+    for side in [-1.0f32, 1.0] {
+        for k in 0..ramp / 2 {
+            let (a, b) = (-s.ramp * 0.9 * k.to_f32() / (ramp / 2).to_f32() - 0.8, -s.ramp * 0.9 * (k.to_f32() + 0.5) / (ramp / 2).to_f32() - 0.8)
+            let (inner, outer) = (side * (s.half - 0.35), side * s.half)
+            m.quad(on_jump(f, t, a, inner), on_jump(f, t, b, inner), on_jump(f, t, b, outer), on_jump(f, t, a, outer), paint, 2.6)
+        }
+    }
+}
+
+fn band(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, f: Feature, a: f32, b: f32, half: f32, ink: ui.Color) {
+    m.quad(on_jump(f, t, a, -half), on_jump(f, t, b, -half), on_jump(f, t, b, half), on_jump(f, t, a, half), ink, 2.6)
+}
+
+/// The top and both flanks of a jump between two distances past the lip.
+fn strip(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, f: Feature, a: f32, b: f32) {
+    let s = f.kind.shape()
+    let (al, bl) = (on_jump(f, t, a, -s.half), on_jump(f, t, b, -s.half))
+    let (ar, br) = (on_jump(f, t, a, s.half), on_jump(f, t, b, s.half))
+    let up = ar.sub(al).cross(bl.sub(al)).unit()
+    m.quad(al, bl, br, ar, packed(m, al.toward(br, 0.5), up), 2.0)
+    for side in [-1.0f32, 1.0] {
+        let (a0, b0) = (if side < 0.0 { al } else { ar }, if side < 0.0 { bl } else { br })
+        let (a1, b1) = (on_jump(f, t, a, side * (s.half + SIDE)), on_jump(f, t, b, side * (s.half + SIDE)))
+        let out = freeski.space.v3(f.north * side, -f.east * side, 0.7).unit()
+        let mid = a0.toward(b1, 0.5)
+        let (crest, foot) = (packed(m, mid, out.add(up.times(0.35)).unit()), packed(m, mid, out.times(0.9).add(up.times(0.6)).unit()))
+        m.tri(a0, b0, b1, crest, crest, foot, 1.8)
+        m.tri(a0, b1, a1, crest, foot, foot, 1.8)
+    }
+}
+
+/// Groomed snow on a jump, facing `n`.
+fn packed(m: freeski.mesh.Mesh, at: freeski.space.V3, n: freeski.space.V3) -> ui.Color {
+    let away = at.sub(m.cam.eye).length()
+    freeski.scene.aired(freeski.scene.snow_ink(at, n, 1.0, away), away)
+}

@@ -1,0 +1,272 @@
+/// Game state, input and the frame clock.
+namespace freeski
+
+pub const MAX_FRAME: f32 = 0.05
+const FINISH_REACH: f32 = 70.0
+
+@derive(Copy, Eq, Show)
+pub enum Screen { Menu, Ride, Wardrobe, Map }
+
+@derive(Copy, Eq, Show)
+pub enum Pedal { Left, Right, Tuck, Brake, Jump, Grab(freeski.ride.Grab) }
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Start(u64)
+    Continue
+    Restart
+    Menu
+    OpenWardrobe
+    Dress(freeski.look.Change)
+    Tick
+    Hold { pedal: Pedal, down: bool }
+    ReleaseAll
+    ToggleMap
+    /// The pointer is over these metres on the full map.
+    Hover { x: f32, y: f32 }
+    DropAt { x: f32, y: f32 }
+    Ignore
+}
+
+/// What the chase camera remembers between steps, so that it moves smoothly.
+@derive(Copy)
+struct Chase {
+    /// Direction of travel it stays behind, in radians.
+    course: f32 = 0.0
+    /// The skier's speed and height.
+    pace: f32 = 0.0
+    level: f32 = 0.0
+    /// How far it has pulled back for a jump, from 0 to 1.
+    flight: f32 = 0.0
+    /// Metres it is lifted to see over the snow.
+    rise: f32 = 0.0
+}
+
+pub struct Game {
+    pub screen: Screen = .Menu
+    pub drop: u64 = 0
+    pub mountain: freeski.terrain.Terrain
+    pub scenery: freeski.scenery.Scenery
+    pub trail: freeski.trail.Trail = freeski.trail.Trail.new()
+    pub ride: freeski.ride.Ride
+    pub controls: freeski.ride.Controls = freeski.ride.Controls {}
+    pub outfit: freeski.look.Outfit = freeski.look.Outfit {}
+    pub eye: freeski.space.V3
+    pub target: freeski.space.V3
+    chase: Chase = Chase {}
+    pub finished: bool = false
+    /// Which way the wardrobe's skier is turned, in radians.
+    pub turntable: f32 = 2.6
+    /// The screen the full map returns to.
+    pub map_back: Screen = .Menu
+    pub hover: Option<(f32, f32)> = .None
+    /// The start picked on the map, in place of `drop`.
+    pub spot: Option<(f32, f32, f32)> = .None
+    /// Where this ride began.
+    pub from: freeski.space.V3
+    pub owed: f32 = 0.0
+    pub last_ns: u64 = 0
+    pub ticking: bool = false
+}
+
+/// Pistes offered in the menu, by their names in `freeski.data.RUNS`.
+pub const DROPS: [str; 8] = ["HRN-løypa", "SGN-løypa", "Panoramaløypa", "Seljeflatløypa", "Offpist-løypa", "Sætrebakkløypa", "Juniorløypa", "Skiparken"]
+
+/// The start of a piste and the heading along it.
+fn drop_point(drop: u64) -> (f32, f32, f32) {
+    if DROPS[drop] == "Skiparken" { return freeski.park.start() }
+    for run in freeski.data.RUNS {
+        if run.name != DROPS[drop] { continue }
+        let (ax, ay) = freeski.data.RUN_POINTS[run.first]
+        let (bx, by) = freeski.data.RUN_POINTS[run.first + 1]
+        return (ax, ay, std.f32.atan2(bx - ax, by - ay))
+    }
+    (0.0, 0.0, 0.0)
+}
+
+fn new_ride(mountain: freeski.terrain.Terrain, drop: u64) -> freeski.ride.Ride {
+    let (x, y, heading) = drop_point(drop)
+    freeski.ride.Ride.new(mountain, x, y, heading)
+}
+
+pub fn Game.new() -> Game {
+    let mountain = freeski.terrain.load()
+    let ride = new_ride(mountain, 0)
+    let scenery = freeski.scenery.load(mountain)
+    let g = Game { mountain: move mountain, scenery: move scenery, eye: ride.pos, target: ride.pos, from: ride.pos, ride: move ride }
+    g.follow(1000.0)
+    move g
+}
+
+/// Starts from a menu piste.
+pub fn Game.start(mut g: Game, drop: u64) {
+    g.drop = drop
+    g.spot = .None
+    g.launch(drop_point(drop))
+}
+
+/// Starts again from the same place.
+fn Game.again(mut g: Game) { g.launch(g.spot ?? drop_point(g.drop)) }
+
+/// Starts near a place picked on the map, clear of trees and facing downhill.
+pub fn Game.drop_at(mut g: Game, x: f32, y: f32) {
+    let (cx, cy) = g.mountain.clear_spot(x, y)
+    let spot = (cx, cy, freeski.map.downhill(g.mountain, cx, cy))
+    g.spot = .Some(spot)
+    g.launch(spot)
+}
+
+fn Game.launch(mut g: Game, at: (f32, f32, f32)) {
+    g.screen = .Ride
+    g.hover = .None
+    g.ride = freeski.ride.Ride.new(g.mountain, at.0, at.1, at.2)
+    g.from = g.ride.pos
+    g.trail = freeski.trail.Trail.new()
+    g.controls = freeski.ride.Controls {}
+    g.finished = false
+    g.owed = 0.0
+    g.follow(1000.0)
+}
+
+/// How high the camera must be for the ground between it and the skier, and `margin` over it, not to hide them.
+fn Game.clear_view(g: Game, eye: freeski.space.V3, margin: f32) -> f32 {
+    let to = g.ride.pos.add(freeski.space.v3(0.0, 0.0, 1.0))
+    let need = eye.z
+    for k in 1..10u64 {
+        let f = k.to_f32() / 10.0
+        let p = eye.toward(to, f)
+        need = std.f32.max(need, (g.mountain.height(p.x, p.y) + margin - to.z * f) / (1.0 - f))
+    }
+    need
+}
+
+/// Part of the way to go in `seconds` at `rate` per second.
+fn easing(rate: f32, seconds: f32) -> f32 { 1.0 - std.f32.exp(-rate * seconds) }
+
+/// Moves the chase camera on by `seconds`; a long time puts it in place at once.
+pub fn Game.follow(mut g: Game, seconds: f32) {
+    let c = g.chase
+    let r = g.ride
+    let pace = std.f32.hypot(r.vel.x, r.vel.y)
+    let way = if pace > 1.5 { std.f32.atan2(r.vel.x, r.vel.y) } else { r.heading }
+    let turn = 1.5 + (if r.airborne { 1.5 } else { 4.5 }) * std.f32.smoothstep(1.0, 8.0, pace)
+    c.course = freeski.space.wrap(c.course + freeski.space.wrap(way - c.course) * easing(turn, seconds))
+    c.pace += (r.speed() - c.pace) * easing(1.6, seconds)
+    c.level += (r.pos.z - c.level) * easing(if r.airborne { 7.0 } else { 9.0 }, seconds)
+    let aloft = if r.airborne && r.crash_left <= 0.0 { std.f32.smoothstep(0.1, 0.5, r.air_time) } else { 0.0 }
+    c.flight += (aloft - c.flight) * easing(if aloft > c.flight { 3.0 } else { 1.6 }, seconds)
+
+    let back = freeski.space.compass(c.course)
+    let base = freeski.space.v3(r.pos.x, r.pos.y, c.level)
+    let eye = base.sub(back.times(5.6 + c.pace * 0.07 + c.flight * 1.5)).add(freeski.space.v3(0.0, 0.0, 2.3 + c.pace * 0.012 + c.flight * 0.5))
+    let floor = std.f32.max(eye.z, g.mountain.height(eye.x, eye.y) + 1.6)
+    let rise = std.f32.min(std.f32.max(floor, g.clear_view(eye, 0.5)), floor + 14.0) - eye.z
+    c.rise += (rise - c.rise) * easing(if rise > c.rise { 9.0 } else { 2.0 }, seconds)
+    eye.z = std.f32.max(eye.z + c.rise, g.mountain.height(eye.x, eye.y) + 1.1)
+    eye.z = std.f32.max(eye.z, std.f32.min(g.clear_view(eye, 0.1), eye.z + 14.0))
+    g.eye = eye
+    g.target = base.add(back.times(5.0 - c.flight * 2.0)).add(freeski.space.v3(0.0, 0.0, 0.9))
+    g.chase = c
+}
+
+/// The chase camera for a window of `w` by `h` points, seeing wider the faster the skier goes.
+pub fn Game.camera(g: Game, w: f32, h: f32) -> freeski.mesh.Camera {
+    let cam = freeski.mesh.Camera.look(g.eye, g.target, w, h)
+    cam.focal *= 1.0 - 0.16 * std.f32.smoothstep(7.0, 32.0, g.chase.pace)
+    cam
+}
+
+pub fn Game.advance(mut g: Game, seconds: f32) {
+    let gear = freeski.look.SKIS[g.outfit.skis].gear
+    g.owed += std.f32.clamp(seconds, 0.0, MAX_FRAME)
+    while g.owed >= freeski.ride.DT {
+        g.ride.step(g.mountain, g.controls, gear)
+        g.owed -= freeski.ride.DT
+        g.follow(freeski.ride.DT)
+    }
+    g.trail.update(g.mountain, g.ride, g.controls, std.f32.clamp(seconds, 0.0, MAX_FRAME))
+    let (bx, by) = freeski.data.LIFT_POINTS[0]
+    let near_base = std.f32.hypot(g.ride.pos.x - bx, g.ride.pos.y - by) < FINISH_REACH
+    if near_base && std.f32.hypot(g.from.x - bx, g.from.y - by) > FINISH_REACH { g.finished = true }
+}
+
+pub fn Game.hold(mut g: Game, pedal: Pedal, down: bool) {
+    match pedal {
+        .Left => g.controls.left = down
+        .Right => g.controls.right = down
+        .Tuck => g.controls.tuck = down
+        .Brake => g.controls.brake = down
+        .Jump => g.controls.jump = down
+        .Grab(grab) => if down { g.controls.grab = grab } else if g.controls.grab == grab { g.controls.grab = .None }
+    }
+}
+
+/// Starts or resumes the clock for a screen that moves.
+fn run_clock(mut g: Game, mut cmds: ui.Cmds<Msg>) {
+    g.last_ns = std.perf.now_ns()
+    cmds.focus(ui.key("root"))
+    if !g.ticking {
+        g.ticking = true
+        cmds.send(.Tick)
+    }
+}
+
+fn toggle_map(mut g: Game, mut cmds: ui.Cmds<Msg>) {
+    match g.screen {
+        .Map => {
+            g.screen = g.map_back
+            g.hover = .None
+            if g.screen is .Ride { run_clock(mut g, mut cmds) }
+        }
+        .Menu | .Ride => {
+            g.map_back = g.screen
+            g.screen = .Map
+            g.controls = freeski.ride.Controls {}
+            cmds.focus(ui.key("root"))
+        }
+        .Wardrobe => {}
+    }
+}
+
+pub fn on(mut g: Game, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Start(drop) => { g.start(drop); run_clock(mut g, mut cmds) }
+        .Continue => if g.screen is .Menu || (g.screen is .Ride && g.finished) { g.again(); run_clock(mut g, mut cmds) }
+        .Restart => if g.screen is .Ride { g.again(); run_clock(mut g, mut cmds) }
+        .Menu => match g.screen {
+            .Menu => cmds.quit()
+            .Map => toggle_map(mut g, mut cmds)
+            .Ride | .Wardrobe => g.screen = .Menu
+        }
+        .OpenWardrobe => {
+            g.screen = .Wardrobe
+            run_clock(mut g, mut cmds)
+        }
+        .Dress(change) => g.outfit.apply(change)
+        .Tick => {
+            if g.screen is .Ride && !g.finished {
+                let now = std.perf.now_ns()
+                g.advance((now - g.last_ns).to_f32() / 1000000000.0)
+                g.last_ns = now
+                cmds.after(std.time.millis(8), .Tick)
+            } else if g.screen is .Wardrobe {
+                let now = std.perf.now_ns()
+                g.turntable = freeski.space.wrap(g.turntable + 0.7 * (now - g.last_ns).to_f32() / 1000000000.0)
+                g.last_ns = now
+                cmds.after(std.time.millis(16), .Tick)
+            } else {
+                g.ticking = false
+            }
+        }
+        .Hold { pedal, down } => g.hold(pedal, down)
+        .ReleaseAll => g.controls = freeski.ride.Controls {}
+        .ToggleMap => toggle_map(mut g, mut cmds)
+        .Hover { x, y } => if g.screen is .Map { g.hover = .Some((x, y)) }
+        .DropAt { x, y } => if g.screen is .Map && freeski.terrain.inside(x, y) {
+            g.drop_at(x, y)
+            run_clock(mut g, mut cmds)
+        }
+        .Ignore => {}
+    }
+    move cmds
+}

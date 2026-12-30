@@ -16,9 +16,11 @@ Spelet treng 64-bits Windows 10 eller 11.
 | Tast | Handling |
 |---|---|
 | ← → | Sving / spinn |
-| ↑ | Hukesitt / frontflip |
-| ↓ | Brems / bakflip |
+| ↑ | Hukesitt, meir fart |
+| ↓ | Brems |
 | Mellomrom | Hopp |
+| ↓ + mellomrom på hoppkanten, eller ↓ i lufta | Bakflip |
+| ↑ + mellomrom på hoppkanten, eller ↑ i lufta | Frontflip |
 | A S D F | Grabs |
 | M | Stort kart |
 | R | På nytt |

@@ -1,0 +1,271 @@
+/// The groomed lanes that the lifts pull riders along, with the walls of snow the groomer leaves.
+namespace freeski.track
+
+const UP: freeski.space.V3 = freeski.space.V3 { x: 0.0, y: 0.0, z: 1.0 }
+/// Metres from the masts out to the middle of the lane, on the riders' side.
+const CENTRE: f32 = 3.6
+/// Metres from the middle of the lane to the crest of each wall, and from the crest to its foot.
+pub const WALL: f32 = 3.0
+const FOOT: f32 = 0.75
+/// Everything the groomer touched lies within this distance of the middle.
+const EDGE: f32 = 3.9
+/// How far north of its mapped line the laser scan shows the bottom of Storetrekket; the tops agree.
+const STORETREKKET_SHIFT: f32 = 4.5
+const REACH: f32 = 420.0
+const BLOCK: f32 = 6.0
+
+/// A lift line from its bottom, with unit vectors up along it and out to the riders' side.
+@derive(Copy)
+pub struct Track { pub ax: f32, pub ay: f32, pub bx: f32, pub by: f32, ux: f32, uy: f32, ox: f32, oy: f32, pub long: f32 }
+
+/// The lines of the lifts, in the order of `freeski.data.LIFTS`.
+pub fn load() -> Vec<Track> {
+    let out: Vec<Track> = []
+    for way in freeski.data.LIFTS {
+        let (ax, ay) = freeski.data.LIFT_POINTS[way.first]
+        let (bx, by) = freeski.data.LIFT_POINTS[way.first + 1]
+        let shift = if way.name == "Storetrekket" { STORETREKKET_SHIFT } else { 0.0 }
+        out.push(lay(ax, ay, bx, by, shift, if freeski.scenery.kind_of(way.name) is .Plain { 1.0 } else { -1.0 }))
+    }
+    move out
+}
+
+fn lay(ax: f32, ay: f32, bx: f32, by: f32, shift: f32, right: f32) -> Track {
+    let mapped = std.f32.hypot(bx - ax, by - ay)
+    let (sx, sy) = (ax + (by - ay) / mapped * shift, ay - (bx - ax) / mapped * shift)
+    let long = std.f32.hypot(bx - sx, by - sy)
+    let (ux, uy) = ((bx - sx) / long, (by - sy) / long)
+    Track { ax: sx, ay: sy, bx, by, ux, uy, ox: uy * right, oy: -ux * right, long }
+}
+
+/// Metres up the line and out from the middle of the lane.
+pub fn Track.local(k: Track, x: f32, y: f32) -> (f32, f32) {
+    let (dx, dy) = (x - k.ax, y - k.ay)
+    (dx * k.ux + dy * k.uy, dx * k.ox + dy * k.oy - CENTRE)
+}
+
+pub fn Track.point(k: Track, along: f32, across: f32) -> (f32, f32) {
+    let out = across + CENTRE
+    (k.ax + k.ux * along + k.ox * out, k.ay + k.uy * along + k.oy * out)
+}
+
+/// True when the lane or its walls may reach into a square cell around a point.
+pub fn Track.touches(k: Track, x: f32, y: f32, cell: f32) -> bool {
+    let (along, across) = k.local(x, y)
+    std.f32.abs(across) < EDGE + cell && along > -cell && along < k.long + cell
+}
+
+fn Track.ends(k: Track, along: f32) -> f32 { std.f32.clamp((std.f32.min(along, k.long - along) - 6.0) / 10.0, 0.0, 1.0) }
+
+/// How groomed the lane is, from 0 to 1.
+pub fn Track.level(k: Track, along: f32, across: f32) -> f32 {
+    if along < 0.0 || along > k.long { return 0.0 }
+    std.f32.clamp((EDGE - std.f32.abs(across)) / 1.5, 0.0, 1.0)
+}
+
+/// Height of the lumpy walls at a point.
+pub fn Track.raise(k: Track, along: f32, across: f32) -> f32 {
+    let off = std.f32.abs(std.f32.abs(across) - WALL) / FOOT
+    if off >= 1.0 { return 0.0 }
+    let salt: u32 = if across > 0.0 { 71 } else { 72 }
+    let tall = 0.36 + 0.34 * freeski.scene.drift(along, 0.0, 3.4, salt) + 0.3 * (freeski.scene.drift(along, across, 0.75, salt + 2) - 0.4)
+    let q = 1.0 - off
+    k.ends(along) * std.f32.max(tall, 0.1) * q * q * (3.0 - 2.0 * q)
+}
+
+/// Where the lane is sampled across, and which of those samples remain far from the camera.
+const FINE: [f32; 21] = [-3.9, -3.65, -3.4, -3.2, -3.0, -2.8, -2.6, -2.35, -2.1, -1.1, 0.0, 1.1, 2.1, 2.35, 2.6, 2.8, 3.0, 3.2, 3.4, 3.65, 3.9]
+const PLAIN: [u64; 8] = [0, 2, 4, 8, 12, 16, 18, 20]
+/// Rows per block and how far away they are used; rows merge smoothly before the next step.
+const ROWS: [(u64, f32); 5] = [(16, 19.0), (8, 38.0), (4, 76.0), (2, 160.0), (1, 420.0)]
+/// Beyond this distance only the `PLAIN` samples remain.
+const PLAIN_FROM: f32 = 50.0
+/// Loose clumps of snow are drawn this far from the camera.
+const CLUMP_REACH: f32 = 44.0
+
+pub fn paint(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain) {
+    for k in t.tracks {
+        let (near, across) = k.local(m.cam.eye.x, m.cam.eye.y)
+        let left = REACH * REACH - across * across
+        if left <= 0.0 { continue }
+        let half = left.sqrt()
+        let block = std.f32.floor(std.f32.clamp(near - half, 0.0, k.long) / BLOCK)
+        while block * BLOCK < std.f32.min(near + half, k.long) {
+            let from = block * BLOCK
+            let to = std.f32.min(from + BLOCK, k.long)
+            block += 1.0
+            let (x, y) = k.point((from + to) * 0.5, 0.0)
+            let mid = t.at(x, y)
+            if !m.cam.sees(mid, 6.0) { continue }
+            let away = mid.sub(m.cam.eye).length()
+            strip(mut m, t, k, from, to, away)
+            if away < 34.0 { comb(mut m, t, k, from, to) }
+            if away < CLUMP_REACH + BLOCK { clumps(mut m, t, k, from, to) }
+        }
+    }
+}
+
+@derive(Copy)
+struct Dot { at: freeski.space.V3, ink: ui.Color }
+
+fn mixed(a: Dot, b: Dot, f: f32) -> Dot { Dot { at: a.at.toward(b.at, f), ink: freeski.mesh.tint(a.ink, b.ink, f) } }
+
+/// Crumbs too small for the skis to feel, added to the walls close to the camera.
+fn crumbs(along: f32, across: f32) -> f32 {
+    let off = std.f32.abs(std.f32.abs(across) - WALL) / 0.85
+    if off >= 1.0 { return 0.0 }
+    (1.0 - off * off) * 0.2 * (freeski.scene.drift(along, across, 0.55, 75) - 0.5)
+}
+
+fn dot_at(m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, k: Track, along: f32, across: f32) -> Dot {
+    let (x, y) = k.point(along, across)
+    let at = t.at(x, y)
+    // The outer rim fades into the snow around it, the ends into the stations and crossings into pistes.
+    let solid = std.f32.clamp((EDGE - std.f32.abs(across)) / 0.4, 0.0, 1.0) * std.f32.clamp(std.f32.min(along, k.long - along) / 6.0, 0.0, 1.0) * (1.0 - on_piste(t, x, y))
+    if solid <= 0.0 { return Dot { at, ink: freeski.scene.haze().with_alpha(0.0) } }
+    let away = at.sub(m.cam.eye).length()
+    let e: f32 = 0.22
+    let (ex, ey) = ((t.height(x + e, y) - at.z) / e, (t.height(x, y + e) - at.z) / e)
+    let rough = k.ends(along) * std.f32.clamp(2.0 - away / 23.0, 0.0, 1.0) * (1.0 - on_piste(t, x, y))
+    if rough > 0.0 && std.f32.abs(across) > 2.1 {
+        let here = crumbs(along, across)
+        let (du, dv) = ((crumbs(along + e, across) - here) / e * rough, (crumbs(along, across + e) - here) / e * rough)
+        ex += k.ux * du + k.ox * dv
+        ey += k.uy * du + k.oy * dv
+        at.z += here * rough
+    }
+    let n = freeski.space.v3(-ex, -ey, 1.0).unit()
+    let ink = freeski.scene.snow_ink(at, n, t.groom_at(x, y), away)
+    Dot { at, ink: freeski.scene.aired(ink, away).with_alpha(solid) }
+}
+
+/// 1 where a piste takes over from the lane.
+fn on_piste(t: freeski.terrain.Terrain, x: f32, y: f32) -> f32 { std.f32.clamp((t.piste_at(x, y) - 0.4) / 0.4, 0.0, 1.0) }
+
+/// One block of the lane, `away` metres off. Blocks with different numbers of rows meet without gaps
+/// because the rows and samples that the coarser one lacks have already merged into their neighbours.
+fn strip(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, k: Track, from: f32, to: f32, away: f32) {
+    let level: u64 = 0
+    while level + 1 < ROWS.len() && away > ROWS[level].1 { level += 1 }
+    let (steps, last) = ROWS[level]
+    let merge = std.f32.clamp((away - last * 0.7) / (last * 0.28), 0.0, 1.0)
+    let plain = away > PLAIN_FROM + BLOCK
+    let wide = if plain { PLAIN.len() } else { FINE.len() }
+    let dots: Vec<Dot> = Vec.with_capacity((steps + 1) * wide)
+    for s in 0..=steps {
+        let along = from + (to - from) * s.to_f32() / steps.to_f32()
+        if plain { for i in PLAIN { dots.push(dot_at(m, t, k, along, FINE[i])) } } else { row(m, t, k, along, mut dots) }
+    }
+    if steps > 1 && merge > 0.0 {
+        for s in 0..steps / 2 {
+            for i in 0..wide {
+                let at = (s * 2 + 1) * wide + i
+                dots[at] = mixed(dots[at], mixed(dots[at - wide], dots[at + wide], 0.5), merge)
+            }
+        }
+    }
+    for s in 0..steps {
+        for i in 0..wide - 1 {
+            let (a, b) = (dots[s * wide + i], dots[s * wide + i + 1])
+            let (c, d) = (dots[(s + 1) * wide + i + 1], dots[(s + 1) * wide + i])
+            if a.ink.a + b.ink.a + c.ink.a + d.ink.a <= 0.0 { continue }
+            m.tri(a.at, b.at, c.at, a.ink, b.ink, c.ink, 0.4)
+            m.tri(a.at, c.at, d.at, a.ink, c.ink, d.ink, 0.4)
+        }
+    }
+}
+
+/// One row across the lane whose finer samples sink into the `PLAIN` ones with distance.
+fn row(m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, k: Track, along: f32, mut into: Vec<Dot>) {
+    let first = into.len()
+    for across in FINE { into.push(dot_at(m, t, k, along, across)) }
+    let (x, y) = k.point(along, 0.0)
+    let merge = std.f32.clamp((t.at(x, y).sub(m.cam.eye).length() - PLAIN_FROM * 0.75) / (PLAIN_FROM * 0.25), 0.0, 1.0)
+    if merge <= 0.0 { return }
+    for p in 1..PLAIN.len() {
+        let (i, j) = (PLAIN[p - 1], PLAIN[p])
+        for q in i + 1..j {
+            let f = (FINE[q] - FINE[i]) / (FINE[j] - FINE[i])
+            into[first + q] = mixed(into[first + q], mixed(into[first + i], into[first + j], f), merge)
+        }
+    }
+}
+
+/// Lumps of snow that the groomer threw up, along the crests and at the feet of the walls.
+fn clumps(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, k: Track, from: f32, to: f32) {
+    let gap: f32 = 0.3
+    let first = std.f32.ceil(from / gap).to_i64()
+    for i in first..std.f32.ceil(to / gap).to_i64() {
+        for side in 0..2i64 {
+            let chance = freeski.terrain.noise(i, side, 76)
+            let pack = freeski.scene.drift(i.to_f32() * gap, side.to_f32() * 40.0, 2.6, 78)
+            if chance > pack * 0.9 { continue }
+            let along = (i.to_f32() + freeski.terrain.noise(i, side, 79)) * gap
+            let place = freeski.terrain.noise(i, side, 80)
+            let out = if place < 0.4 { WALL + (place - 0.2) * 0.9 } else if place < 0.8 { WALL + 0.5 + (place - 0.4) * 1.3 } else { WALL - 0.45 - (place - 0.8) * 1.6 }
+            let (x, y) = k.point(along, if side == 0 { -out } else { out })
+            let size = 0.045 + 0.13 * freeski.terrain.noise(i, side, 81) * freeski.terrain.noise(i, side, 82)
+            clump(mut m, t, k.ends(along) * size * (1.0 - on_piste(t, x, y)), t.at(x, y), i * 2 + side)
+        }
+    }
+}
+
+/// A rough lump half sunk into the snow, `size` metres in radius; it shrinks away with distance.
+fn clump(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, size: f32, at: freeski.space.V3, seed: i64) {
+    let away = at.sub(m.cam.eye).length()
+    let r = size * std.f32.clamp((CLUMP_REACH - away) / 16.0, 0.0, 1.0)
+    if r < 0.012 || !m.cam.sees(at, 0.3) { return }
+    let top = at.add(freeski.space.v3((freeski.terrain.noise(seed, 0, 83) - 0.5) * r * 0.6, (freeski.terrain.noise(seed, 1, 83) - 0.5) * r * 0.6, r * 0.85))
+    let (foot, waist): (Vec<freeski.space.V3>, Vec<freeski.space.V3>) = (Vec.with_capacity(5), Vec.with_capacity(5))
+    for c in 0..5u64 {
+        let (sin, cos) = std.f32.sin_cos((c.to_f32() + 0.7 * freeski.terrain.noise(seed, c.to_i64(), 84)) * std.f32.TAU / 5.0)
+        let reach = r * (0.85 + 0.4 * freeski.terrain.noise(seed, c.to_i64(), 85))
+        let (x, y) = (at.x + sin * reach, at.y + cos * reach)
+        foot.push(freeski.space.v3(x, y, t.height(x, y) - 0.01))
+        waist.push(freeski.space.v3(at.x + sin * reach * 0.82, at.y + cos * reach * 0.82, at.z + r * (0.4 + 0.35 * freeski.terrain.noise(seed, c.to_i64(), 86))))
+    }
+    for c in 0..5u64 {
+        let d = (c + 1) % 5
+        facet(mut m, at, top, waist[d], waist[c], away)
+        facet(mut m, at, waist[c], waist[d], foot[d], away)
+        facet(mut m, at, waist[c], foot[d], foot[c], away)
+    }
+}
+
+/// One flat side of a lump around `mid`, lit partly as if the lump were round.
+fn facet(mut m: freeski.mesh.Mesh, mid: freeski.space.V3, a: freeski.space.V3, b: freeski.space.V3, c: freeski.space.V3, away: f32) {
+    let flat = b.sub(a).cross(c.sub(a)).unit()
+    if flat.dot(m.cam.eye.sub(a)) <= 0.0 { return }
+    let inks: [ui.Color; 3] = [round_ink(mid, a, flat, away), round_ink(mid, b, flat, away), round_ink(mid, c, flat, away)]
+    m.tri(a, b, c, inks[0], inks[1], inks[2], 0.6)
+}
+
+fn round_ink(mid: freeski.space.V3, at: freeski.space.V3, flat: freeski.space.V3, away: f32) -> ui.Color {
+    let n = at.sub(mid).unit().add(flat).unit()
+    freeski.scene.aired(freeski.scene.snow_ink(at, n, 1.0, away), away)
+}
+
+/// Fine lines from the groomer, and the grooves worn by the riders.
+fn comb(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, k: Track, from: f32, to: f32) {
+    let steps: u64 = 3
+    for s in 0..steps {
+        let low = from + (to - from) * s.to_f32() / steps.to_f32()
+        let high = from + (to - from) * (s.to_f32() + 1.0) / steps.to_f32()
+        for lane in -5i64..=5 { groove(mut m, t, k, low, high, lane.to_f32() * 0.4, 0.12, 0.3) }
+        for lane in [-2.2f32, -1.98, -1.62, -1.4] { groove(mut m, t, k, low, high, lane, 0.13, 0.5) }
+    }
+}
+
+fn groove(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, k: Track, low: f32, high: f32, across: f32, width: f32, depth: f32) {
+    let (ax, ay) = k.point(low, across)
+    let (bx, by) = k.point(high, across)
+    if on_piste(t, (ax + bx) * 0.5, (ay + by) * 0.5) > 0.5 { return }
+    let (a, b) = (t.at(ax, ay), t.at(bx, by))
+    if !m.cam.sees(a.toward(b, 0.5), 1.2) { return }
+    freeski.scene.ridge(mut m, a, b, width, depth * worn(m, a, low, across), depth * worn(m, b, high, across), 1.5)
+}
+
+/// How clearly a groove shows: less with distance and where loose snow has filled it.
+fn worn(m: freeski.mesh.Mesh, at: freeski.space.V3, along: f32, across: f32) -> f32 {
+    std.f32.clamp((32.0 - at.sub(m.cam.eye).length()) / 20.0, 0.0, 1.0) * (0.6 + 0.7 * freeski.scene.drift(along, across * 2.0, 4.0, 77))
+}

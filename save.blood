@@ -1,0 +1,61 @@
+/// Keeps the outfit between sessions as `key value` lines in the user's application folder.
+namespace freeski.save
+
+const PART_KEYS: [str; 8] = ["jacket", "accent", "pants", "headwear", "goggles", "gloves", "boots", "skin"]
+const PATTERN_KEYS: [str; 4] = ["solid", "stripe", "two-tone", "sleeves"]
+const HAT_KEYS: [str; 2] = ["helmet", "beanie"]
+
+pub fn encode(o: freeski.look.Outfit) -> str {
+    let out = ""
+    for i in 0..PART_KEYS.len() { out.push("${PART_KEYS[i]} ${o.ink(freeski.look.PARTS[i])}\n") }
+    for i in 0..PATTERN_KEYS.len() { if freeski.look.PATTERNS[i] == o.pattern { out.push("pattern ${PATTERN_KEYS[i]}\n") } }
+    for i in 0..HAT_KEYS.len() { if freeski.look.HATS[i] == o.hat { out.push("hat ${HAT_KEYS[i]}\n") } }
+    out.push("skis ${freeski.look.SKIS[o.skis].name}\n")
+    move out
+}
+
+/// Reads an outfit; anything unknown or damaged keeps its default.
+pub fn decode(text: str) -> freeski.look.Outfit {
+    let o = freeski.look.Outfit {}
+    for line in text.lines() {
+        let words = line.split(" ")
+        if words.len() == 2 { set(mut o, words[0], words[1].trim()) }
+    }
+    o
+}
+
+fn set(mut o: freeski.look.Outfit, key: str, value: str) {
+    for i in 0..PART_KEYS.len() {
+        if key != PART_KEYS[i] { continue }
+        let part = freeski.look.PARTS[i]
+        let ink = (std.num.parse_u64(value) ?? std.u64.MAX)
+        if ink <= 0xffffff && freeski.look.offers(part, ink.to_u32()) { o.paint(part, ink.to_u32()) }
+    }
+    if key == "pattern" { for i in 0..PATTERN_KEYS.len() { if value == PATTERN_KEYS[i] { o.pattern = freeski.look.PATTERNS[i] } } }
+    if key == "hat" { for i in 0..HAT_KEYS.len() { if value == HAT_KEYS[i] { o.hat = freeski.look.HATS[i] } } }
+    if key == "skis" { for i in 0..freeski.look.SKIS.len() { if value == freeski.look.SKIS[i].name { o.skis = i } } }
+}
+
+fn folder() -> Option<str> needs { std.sys.Env } {
+    if std.os.target() is .MacOs {
+        let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+        return if home.is_empty() { .None } else { .Some("$home/Library/Application Support/Sogn Freeski") }
+    }
+    let .Some(base) = std.sys.config_dir() else { return .None }
+    .Some("$base/Sogn Freeski")
+}
+
+/// The saved outfit, or the default when none can be read.
+pub fn load() -> freeski.look.Outfit needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = folder() else { return freeski.look.Outfit {} }
+    decode(std.sys.Fs.read_text("$dir/outfit.txt") ?? "")
+}
+
+/// Writes the outfit and reports whether it was stored; the game goes on either way.
+pub fn store(o: freeski.look.Outfit) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = folder() else { return false }
+    let made = try std.sys.Fs.make_dir_all(dir)
+    if made.is_err() { return false }
+    let text = encode(o)
+    (try std.sys.Fs.write_atomic("$dir/outfit.txt", std.bytes.of_str(text))).is_ok()
+}

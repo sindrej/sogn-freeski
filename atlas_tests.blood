@@ -1,0 +1,85 @@
+namespace freeski
+
+fn opened(g: Game) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(64, 1200.0, 750.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(g, mut shell, ui.OutlineText {}, draw)
+    move scene
+}
+
+fn riding() -> Game {
+    let g = Game.new()
+    g.start(3)
+    move g
+}
+
+test "M opens the map mid-ride and M goes on from the same place" {
+    let g = riding()
+    let scene = opened(g)
+    let before = g.ride.pos
+    scene.input_with(mut g, ui.Input.Key { key: .Char { ch: 'm' } }, draw, on)
+    assert g.screen is .Map
+    let _ = on(mut g, .Tick, ui.Cmds.new())
+    assert g.ride.pos == before
+    scene.input_with(mut g, ui.Input.Key { key: .Char { ch: 'm' } }, draw, on)
+    assert g.screen is .Ride
+}
+
+test "clicking the map drops the skier there and restart returns to it" {
+    let g = riding()
+    let scene = opened(g)
+    scene.input_with(mut g, ui.Input.Key { key: .Char { ch: 'm' } }, draw, on)
+    let want = drop_point(0)
+    let (x, y) = Sheet.of(1200.0, 750.0).to(want.0, want.1)
+    scene.input_with(mut g, ui.Input.Move { x, y }, draw, on)
+    assert g.hover is .Some(_)
+    scene.input_with(mut g, ui.Input.Down { x, y }, draw, on)
+    scene.input_with(mut g, ui.Input.Up { x, y }, draw, on)
+    assert g.screen is .Ride
+    assert std.f32.hypot(g.from.x - want.0, g.from.y - want.1) < 10.0
+    let from = g.from
+    for _ in 0..120u64 { g.advance(0.0166667) }
+    g.again()
+    assert g.ride.pos == from
+}
+
+test "escape leaves the map for the menu it came from" {
+    let g = Game.new()
+    let scene = opened(g)
+    scene.input_with(mut g, ui.Input.Key { key: .Char { ch: 'M' } }, draw, on)
+    assert g.screen is .Map
+    scene.input_with(mut g, ui.Input.Key { key: .Escape }, draw, on)
+    assert g.screen is .Menu && !scene.quit
+}
+
+test "a drop anywhere on the mountain is clear of trees and survives the first seconds" {
+    let g = Game.new()
+    for i in 1..12u64 {
+        for j in 1..12u64 {
+            g.drop_at(i.to_f32() * 300.0, j.to_f32() * 300.0)
+            for _ in 0..20u64 { g.advance(0.0166667) }
+            assert g.ride.crash_left <= 0.0
+        }
+    }
+}
+
+test "typing a grab letter reaches the skier" {
+    let g = riding()
+    let scene = opened(g)
+    scene.input_with(mut g, ui.Input.Focus { id: ui.key("root") }, draw, on)
+    scene.input_with(mut g, ui.Input.Commit { text: "a" }, draw, on)
+    assert g.controls.grab is .Safety
+}
+
+test "the cliff band reads as steep on the map and the base does not" {
+    let g = Game.new()
+    let steep: u64 = 0
+    for i in 0..20u64 {
+        let x = 2050.0 + i.to_f32() * 50.0
+        for j in 0..15u64 { if g.mountain.steepness(x, 1950.0 + j.to_f32() * 10.0) > 50.0 { steep += 1; break } }
+    }
+    assert steep > 12
+    let (bx, by) = freeski.data.LIFT_POINTS[0]
+    assert g.mountain.steepness(bx, by) < 20.0
+}

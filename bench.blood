@@ -1,0 +1,26 @@
+/// Developer tool: prints triangles and paint time along each drop.
+///
+/// usage: blood run --release freeski.bench.main
+namespace freeski.bench
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let from = std.perf.now_ns()
+        let g = freeski.Game.new()
+        std.sys.Stdio.write_out("load ${(std.perf.now_ns() - from) / 1000} us\n")?
+        for drop in 0..freeski.DROPS.len() {
+            g.start(drop)
+            for stop in 0..4u64 {
+                for _ in 0..480u64 { g.advance(0.0166667) }
+                let best = std.u64.MAX
+                let n: u64 = 0
+                for _ in 0..12u64 {
+                    let t0 = std.perf.now_ns()
+                    n = freeski.frame(g, 1200.0, 750.0).len()
+                    best = std.num.min(best, std.perf.now_ns() - t0)
+                }
+                std.sys.Stdio.write_out("${freeski.DROPS[drop]} ${(stop + 1) * 8}s: $n tris ${best / 1000} us z=${g.ride.pos.z.to_u64()} v=${g.ride.speed().to_u64()}\n")?
+            }
+        }
+    }
+}

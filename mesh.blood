@@ -1,0 +1,171 @@
+/// Projects shaded triangles to the screen and sorts them from far to near.
+namespace freeski.mesh
+
+const NEAR: f32 = 0.25
+const SHARP: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+
+@derive(Copy)
+pub struct Camera {
+    pub eye: freeski.space.V3
+    pub right: freeski.space.V3
+    pub up: freeski.space.V3
+    pub ahead: freeski.space.V3
+    pub focal: f32
+    pub w: f32
+    pub h: f32
+}
+
+pub fn Camera.look(eye: freeski.space.V3, target: freeski.space.V3, w: f32, h: f32) -> Camera {
+    let ahead = target.sub(eye).unit()
+    let right = ahead.cross(freeski.space.v3(0.0, 0.0, 1.0)).unit()
+    Camera { eye, right, up: right.cross(ahead), ahead, focal: std.f32.max(h * 0.95, w * 0.62), w, h }
+}
+
+/// A point relative to the camera: right, up and depth.
+pub fn Camera.view(c: Camera, p: freeski.space.V3) -> freeski.space.V3 {
+    let d = p.sub(c.eye)
+    freeski.space.v3(d.dot(c.right), d.dot(c.up), d.dot(c.ahead))
+}
+
+/// True when a ball around `p` may be on screen.
+pub fn Camera.sees(c: Camera, p: freeski.space.V3, radius: f32) -> bool {
+    let q = c.view(p)
+    if q.z < -radius { return false }
+    let depth = std.f32.max(q.z, 0.0) + radius
+    std.f32.abs(q.x) < depth * c.w * 0.5 / c.focal + radius * 1.5 && std.f32.abs(q.y) < depth * c.h * 0.5 / c.focal + radius * 1.5
+}
+
+@derive(Copy)
+struct Corner { at: freeski.space.V3, ink: ui.Color }
+
+pub struct Mesh {
+    pub cam: Camera
+    tris: Vec<ui.engine.TriInst>
+    order: Vec<u64>
+}
+
+pub fn Mesh.new(cam: Camera) -> Mesh {
+    Mesh { cam, tris: Vec.with_capacity(12000), order: Vec.with_capacity(12000) }
+}
+
+fn blend(a: Corner, b: Corner, t: f32) -> Corner {
+    Corner { at: a.at.toward(b.at, t), ink: tint(a.ink, b.ink, t) }
+}
+
+/// Mixes two colours in linear light.
+pub fn tint(a: ui.Color, b: ui.Color, t: f32) -> ui.Color {
+    ui.Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
+/// How far `p` is from the camera, less `lift` metres; the sorting depth for a whole part.
+pub fn Mesh.depth(m: Mesh, p: freeski.space.V3, lift: f32) -> f32 { p.sub(m.cam.eye).length() - lift }
+
+/// Adds a world-space triangle. A larger `lift` draws it as if it were that many metres nearer.
+pub fn Mesh.tri(mut m: Mesh, a: freeski.space.V3, b: freeski.space.V3, c: freeski.space.V3, ink_a: ui.Color, ink_b: ui.Color, ink_c: ui.Color, lift: f32) {
+    let depth = (m.depth(a, 0.0) + m.depth(b, 0.0) + m.depth(c, 0.0)) / 3.0 - lift
+    m.facet(a, b, c, ink_a, ink_b, ink_c, depth)
+}
+
+/// Adds a world-space triangle sorted at `depth`. Triangles of equal depth keep their order.
+pub fn Mesh.facet(mut m: Mesh, a: freeski.space.V3, b: freeski.space.V3, c: freeski.space.V3, ink_a: ui.Color, ink_b: ui.Color, ink_c: ui.Color, depth: f32) {
+    let p = Corner { at: m.cam.view(a), ink: ink_a }
+    let q = Corner { at: m.cam.view(b), ink: ink_b }
+    let r = Corner { at: m.cam.view(c), ink: ink_c }
+    let (pi, qi, ri) = (p.at.z > NEAR, q.at.z > NEAR, r.at.z > NEAR)
+    if pi && qi && ri { m.put(p, q, r, depth); return }
+    if !pi && !qi && !ri { return }
+    if pi == qi { m.clip(r, p, q, ri, depth) } else if qi == ri { m.clip(p, q, r, pi, depth) } else { m.clip(q, r, p, qi, depth) }
+}
+
+/// Cuts at the near plane; `lone` is on the other side from `a` and `b`.
+fn Mesh.clip(mut m: Mesh, lone: Corner, a: Corner, b: Corner, lone_inside: bool, depth: f32) {
+    let to_a = blend(lone, a, (NEAR + 0.001 - lone.at.z) / (a.at.z - lone.at.z))
+    let to_b = blend(lone, b, (NEAR + 0.001 - lone.at.z) / (b.at.z - lone.at.z))
+    if lone_inside { m.put(lone, to_a, to_b, depth) } else {
+        m.put(to_a, a, b, depth)
+        m.put(to_a, b, to_b, depth)
+    }
+}
+
+fn Mesh.put(mut m: Mesh, a: Corner, b: Corner, c: Corner, depth: f32) {
+    let (w, h, f) = (m.cam.w, m.cam.h, m.cam.focal)
+    let (ax, ay) = (w * 0.5 + a.at.x * f / a.at.z, h * 0.5 - a.at.y * f / a.at.z)
+    let (bx, by) = (w * 0.5 + b.at.x * f / b.at.z, h * 0.5 - b.at.y * f / b.at.z)
+    let (cx, cy) = (w * 0.5 + c.at.x * f / c.at.z, h * 0.5 - c.at.y * f / c.at.z)
+    if std.f32.max(std.f32.max(ax, bx), cx) < 0.0 || std.f32.min(std.f32.min(ax, bx), cx) > w { return }
+    if std.f32.max(std.f32.max(ay, by), cy) < 0.0 || std.f32.min(std.f32.min(ay, by), cy) > h { return }
+    let far = std.f32.clamp(100000.0 - depth, 0.0, 200000.0) * 1000.0
+    m.order.push((far.to_u64() << 24) | m.tris.len())
+    m.tris.push(ui.engine.tri_inst(ax, ay, bx, by, cx, cy, a.ink, b.ink, c.ink, 1.0, ui.engine.NO_CLIP, SHARP))
+}
+
+pub fn Mesh.quad(mut m: Mesh, a: freeski.space.V3, b: freeski.space.V3, c: freeski.space.V3, d: freeski.space.V3, ink: ui.Color, lift: f32) {
+    m.tri(a, b, c, ink, ink, ink, lift)
+    m.tri(a, c, d, ink, ink, ink, lift)
+}
+
+/// A closed round limb between two points, sorted by its middle.
+pub fn Mesh.limb(mut m: Mesh, a: freeski.space.V3, b: freeski.space.V3, ra: f32, rb: f32, ink: ui.Color, lift: f32) {
+    let axis = b.sub(a).unit()
+    let any = if std.f32.abs(axis.z) < 0.9 { freeski.space.v3(0.0, 0.0, 1.0) } else { freeski.space.v3(1.0, 0.0, 0.0) }
+    m.tube(a, b, any, (ra, ra), (rb, rb), ink, m.depth(a.toward(b, 0.5), lift))
+}
+
+const SIDES: u64 = 10
+
+/// A closed oval tube. `wide` points along the first radius at each end; the second is across it.
+pub fn Mesh.tube(mut m: Mesh, a: freeski.space.V3, b: freeski.space.V3, wide: freeski.space.V3, ra: (f32, f32), rb: (f32, f32), ink: ui.Color, depth: f32) {
+    let axis = b.sub(a).unit()
+    let u = wide.sub(axis.times(wide.dot(axis))).unit()
+    let v = axis.cross(u)
+    let ends = [a, b]
+    let radii = [ra, rb]
+    for k in 0..2u64 {
+        let out = if k == 0 { axis.times(-1.0) } else { axis }
+        if out.dot(m.cam.eye.sub(ends[k])) <= 0.0 { continue }
+        let lit = shade(ink, out)
+        for s in 1..SIDES - 1 {
+            m.facet(rim(ends[k], u, v, radii[k], 0), rim(ends[k], u, v, radii[k], s), rim(ends[k], u, v, radii[k], s + 1), lit, lit, lit, depth)
+        }
+    }
+    let mean = ((ra.0 + rb.0) * 0.5, (ra.1 + rb.1) * 0.5)
+    for s in 0..SIDES {
+        let n0 = oval_normal(u, v, mean, s)
+        let n1 = oval_normal(u, v, mean, s + 1)
+        let (a0, a1) = (rim(a, u, v, ra, s), rim(a, u, v, ra, s + 1))
+        let (b0, b1) = (rim(b, u, v, rb, s), rim(b, u, v, rb, s + 1))
+        let face = a1.sub(a0).cross(b0.sub(a0)).add(b1.sub(b0).cross(b1.sub(a1)))
+        if face.dot(m.cam.eye.sub(a0.toward(b1, 0.5))) <= 0.0 { continue }
+        let (i0, i1) = (shade(ink, n0), shade(ink, n1))
+        m.facet(a0, a1, b1, i0, i1, i1, depth)
+        m.facet(a0, b1, b0, i0, i1, i0, depth)
+    }
+}
+
+fn turn_of(s: u64) -> (f32, f32) { std.f32.sin_cos((s % SIDES).to_f32() * std.f32.TAU / SIDES.to_f32()) }
+
+fn rim(at: freeski.space.V3, u: freeski.space.V3, v: freeski.space.V3, r: (f32, f32), s: u64) -> freeski.space.V3 {
+    let (sin, cos) = turn_of(s)
+    at.add(u.times(cos * r.0)).add(v.times(sin * r.1))
+}
+
+fn oval_normal(u: freeski.space.V3, v: freeski.space.V3, r: (f32, f32), s: u64) -> freeski.space.V3 {
+    let (sin, cos) = turn_of(s)
+    u.times(cos * r.1).add(v.times(sin * r.0)).unit()
+}
+
+pub fn sun() -> freeski.space.V3 { freeski.space.v3(0.55, -0.55, 0.63) }
+
+/// `ink` lit by the sun on a surface facing `n`.
+pub fn shade(ink: ui.Color, n: freeski.space.V3) -> ui.Color {
+    let k = 0.42 + 0.62 * std.f32.max(n.dot(sun()), 0.0)
+    ui.Color { r: ink.r * k, g: ink.g * k, b: ink.b * (k * 0.9 + 0.1), a: ink.a }
+}
+
+/// The triangles from far to near.
+pub fn Mesh.sorted(mut m: Mesh) -> Vec<ui.engine.TriInst> {
+    m.order.sort_unstable()
+    let out: Vec<ui.engine.TriInst> = Vec.with_capacity(m.tris.len())
+    for key in m.order { out.push(m.tris[key & 16777215]) }
+    move out
+}

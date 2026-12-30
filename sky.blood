@@ -1,0 +1,156 @@
+/// The sky: a graded dome with the sun and drifting winter clouds.
+namespace freeski.sky
+
+const FAR: f32 = 60000.0
+const SECTORS: u64 = 36
+/// The cloud layer is a net fixed to the compass, finest near the horizon.
+const COLUMNS: i64 = 200
+const ROWS: i64 = 38
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// The direction `azimuth` round from north and `rise` above the horizon.
+fn toward(azimuth: f32, rise: f32) -> freeski.space.V3 {
+    let (s, c) = std.f32.sin_cos(rise)
+    let flat = freeski.space.compass(azimuth)
+    freeski.space.v3(flat.x * c, flat.y * c, s)
+}
+
+/// `v` from 0 at `low` to 1 at `high` with soft ends.
+fn ease(low: f32, high: f32, v: f32) -> f32 {
+    let t = std.f32.clamp((v - low) / (high - low), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Clear sky in a direction: haze along the horizon, warmer and paler towards the sun.
+fn air(at: freeski.space.V3) -> ui.Color {
+    let rise = std.f32.max(at.z, 0.0)
+    let low = freeski.mesh.tint(freeski.scene.haze(), rgb(0x9dc3e6), ease(0.0, 0.26, rise))
+    let mid = freeski.mesh.tint(low, rgb(0x5b9ad4), ease(0.1, 0.55, rise))
+    let high = freeski.mesh.tint(mid, rgb(0x2a69b0), ease(0.4, 1.0, rise))
+    let near = std.f32.max(at.dot(freeski.mesh.sun()), 0.0)
+    freeski.mesh.tint(high, rgb(0xfdf3df), 0.34 * near * near * near * near)
+}
+
+pub fn paint(mut m: freeski.mesh.Mesh) {
+    let rises: [f32; 11] = [-0.25, 0.0, 0.04, 0.09, 0.15, 0.23, 0.34, 0.48, 0.68, 1.0, 1.5]
+    let eye = m.cam.eye
+    let steep = m.cam.ahead.z > 0.45
+    let left: Vec<(freeski.space.V3, ui.Color)> = Vec.with_capacity(rises.len())
+    let right: Vec<(freeski.space.V3, ui.Color)> = Vec.with_capacity(rises.len())
+    for k in 0..SECTORS {
+        let a = k.to_f32() * std.f32.TAU / SECTORS.to_f32()
+        let b = (k.to_f32() + 1.0) * std.f32.TAU / SECTORS.to_f32()
+        if !steep && freeski.space.compass((a + b) * 0.5).dot(m.cam.ahead) < 0.1 { continue }
+        left.clear()
+        right.clear()
+        for rise in rises {
+            let (p, q) = (toward(a, rise), toward(b, rise))
+            left.push((eye.add(p.times(FAR)), air(p)))
+            right.push((eye.add(q.times(FAR)), air(q)))
+        }
+        for i in 1..rises.len() {
+            let ((p, ip), (q, iq), (r, ir), (s, is)) = (left[i - 1], right[i - 1], right[i], left[i])
+            m.facet(p, q, r, ip, iq, ir, FAR)
+            m.facet(p, r, s, ip, ir, is, FAR)
+        }
+    }
+    paint_clouds(mut m)
+    paint_sun(mut m)
+}
+
+/// The sun and the light around it, which fades out ring by ring.
+fn paint_sun(mut m: freeski.mesh.Mesh) {
+    let at = freeski.mesh.sun().unit()
+    if at.dot(m.cam.ahead) < 0.2 { return }
+    let c = m.cam.eye.add(at.times(FAR))
+    let right = at.cross(freeski.space.v3(0.0, 0.0, 1.0)).unit()
+    let up = right.cross(at)
+    let rings: [(f32, f32); 7] = [(0.0, 1.0), (0.017, 1.0), (0.03, 0.62), (0.065, 0.36), (0.14, 0.17), (0.27, 0.06), (0.46, 0.0)]
+    let spokes: u64 = 20
+    for i in 1..rings.len() {
+        let (ra, aa) = rings[i - 1]
+        let (rb, ab) = rings[i]
+        let (ia, ib) = (ui.Color.from_rgb(0xfffaea, aa), ui.Color.from_rgb(0xfff4dc, ab))
+        for k in 0..spokes {
+            let (s0, c0) = std.f32.sin_cos(k.to_f32() * std.f32.TAU / spokes.to_f32())
+            let (s1, c1) = std.f32.sin_cos((k.to_f32() + 1.0) * std.f32.TAU / spokes.to_f32())
+            let (p, q) = (right.times(c0).add(up.times(s0)).times(FAR), right.times(c1).add(up.times(s1)).times(FAR))
+            m.facet(c.add(p.times(ra)), c.add(p.times(rb)), c.add(q.times(rb)), ia, ib, ib, FAR - 4000.0)
+            if i > 1 { m.facet(c.add(p.times(ra)), c.add(q.times(rb)), c.add(q.times(ra)), ia, ib, ia, FAR - 4000.0) }
+        }
+    }
+}
+
+@derive(Copy)
+struct Puff { at: freeski.space.V3, dense: f32, seen: bool, ink: ui.Color }
+
+/// The angle above the horizon of a row of the cloud net.
+fn row_rise(j: i64) -> f32 { 0.012 + 1.2 * std.f32.pow(j.to_f32() / ROWS.to_f32(), 1.55) }
+
+/// How thick the clouds are in a direction, from 0 to 1. They lie in a flat layer, so they crowd
+/// together towards the horizon.
+fn density(at: freeski.space.V3) -> f32 {
+    let k = 1.0 / (at.z + 0.13)
+    let (x, y) = (at.x * k, at.y * k)
+    // The wind draws the clouds out across the layer.
+    let (u, v) = (x * 0.8 + y * 0.6, (y * 0.8 - x * 0.6) * 1.9)
+    let bend = freeski.scene.drift(u, v, 1.3, 61)
+    let banks = freeski.scene.drift(u + bend * 0.8, v - bend * 0.6, 1.1, 62)
+    let lumps = freeski.scene.drift(u + bend, v + bend * 0.5, 0.45, 63)
+    if banks * 0.58 + lumps * 0.3 + 0.12 <= 0.53 { return 0.0 }
+    let wisps = freeski.scene.drift(u - v * 0.35, v + bend, 0.2, 64)
+    let sum = banks * 0.58 + lumps * 0.3 + wisps * 0.12
+    ease(0.53, 0.84, sum) * ease(0.012, 0.1, at.z) * (1.0 - ease(0.7, 0.92, at.z))
+}
+
+/// Soft clouds, white where the sun reaches them and blue-grey where they are thick.
+fn paint_clouds(mut m: freeski.mesh.Mesh) {
+    let turn = std.f32.TAU / COLUMNS.to_f32()
+    let heading = std.f32.atan2(m.cam.ahead.x, m.cam.ahead.y)
+    let none = ui.Color.from_rgb(0xffffff, 0.0)
+    let first = std.f32.floor(heading / turn).to_i64()
+    // Level views reach about 40 degrees to each side; steep ones may see clouds all round.
+    let half = if std.f32.abs(m.cam.ahead.z) > 0.45 { COLUMNS / 2 } else { COLUMNS / 6 }
+    let rows: Vec<(f32, f32)> = Vec.with_capacity(ROWS.to_u64() + 1)
+    for j in 0..=ROWS { rows.push(std.f32.sin_cos(row_rise(j))) }
+    let before: Vec<Puff> = Vec.with_capacity(ROWS.to_u64() + 1)
+    let now: Vec<Puff> = Vec.with_capacity(ROWS.to_u64() + 1)
+    for i in first - half..=first + half {
+        now.clear()
+        let flat = freeski.space.compass(i.to_f32() * turn)
+        for (s, c) in rows {
+            let at = freeski.space.v3(flat.x * c, flat.y * c, s)
+            let q = freeski.space.v3(at.dot(m.cam.right), at.dot(m.cam.up), at.dot(m.cam.ahead))
+            let seen = q.z > 0.1 && std.f32.abs(q.x) * m.cam.focal < q.z * (m.cam.w * 0.5) + 60.0 && std.f32.abs(q.y) * m.cam.focal < q.z * (m.cam.h * 0.5) + 90.0
+            now.push(Puff { at, dense: if seen { density(at) } else { 0.0 }, seen, ink: none })
+        }
+        for j in 0..now.len() { if now[j].dense > 0.0 { now[j].ink = puff_ink(now[j], if j + 1 < now.len() { now[j + 1].dense } else { 0.0 }) } }
+        if before.len() > 0 {
+            for j in 1..now.len() {
+                let (a, b, c, d) = (before[j - 1], now[j - 1], now[j], before[j])
+                if !a.seen || !b.seen || !c.seen || !d.seen || a.dense + b.dense + c.dense + d.dense < 0.01 { continue }
+                let (ia, ib, ic, id) = (a.ink, b.ink, c.ink, d.ink)
+                let (pa, pb, pc, pd) = (sky_point(m, a), sky_point(m, b), sky_point(m, c), sky_point(m, d))
+                // Cutting each cell along its more even diagonal keeps the net from showing.
+                if std.f32.abs(a.dense - c.dense) < std.f32.abs(b.dense - d.dense) {
+                    m.facet(pa, pb, pc, ia, ib, ic, FAR - 2000.0)
+                    m.facet(pa, pc, pd, ia, ic, id, FAR - 2000.0)
+                } else {
+                    m.facet(pa, pb, pd, ia, ib, id, FAR - 2000.0)
+                    m.facet(pb, pc, pd, ib, ic, id, FAR - 2000.0)
+                }
+            }
+        }
+        std.mem.swap(mut before, mut now)
+    }
+}
+
+fn sky_point(m: freeski.mesh.Mesh, p: Puff) -> freeski.space.V3 { m.cam.eye.add(p.at.times(FAR)) }
+
+/// The colour of a place in the clouds, darker where more cloud lies `over` it.
+fn puff_ink(p: Puff, over: f32) -> ui.Color {
+    let shade = std.f32.clamp(p.dense * 0.55 + (over - p.dense) * 0.8, 0.0, 0.75)
+    let lit = freeski.mesh.tint(rgb(0xffffff), rgb(0xa9bdd6), shade)
+    freeski.mesh.tint(lit, freeski.scene.haze(), 0.6 * (1.0 - ease(0.02, 0.22, p.at.z))).with_alpha(p.dense * 0.86)
+}

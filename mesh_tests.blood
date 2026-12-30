@@ -1,0 +1,10 @@
+namespace freeski.mesh
+
+fn camera() -> Camera { Camera.look(freeski.space.v3(0.0, -5.0, 1.0), freeski.space.V3 {}, 400.0, 300.0) }
+
+test "a closed tube shows its near cap and side, never its inside" {
+    let m = Mesh.new(camera())
+    let ink = ui.Color.from_rgb(0xffffff, 1.0)
+    m.limb(freeski.space.v3(0.0, -0.5, 0.0), freeski.space.v3(0.0, 0.5, 0.0), 0.2, 0.2, ink, 0.0)
+    assert m.tris.len() > SIDES - 2 && m.tris.len() <= SIDES - 2 + SIDES
+}

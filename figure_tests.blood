@@ -1,0 +1,157 @@
+namespace freeski.figure
+
+/// Triangles for the skier seen from behind in one pose.
+fn drawn(r: freeski.ride.Ride, o: freeski.look.Outfit) -> Vec<ui.engine.TriInst> {
+    let m = freeski.mesh.Mesh.new(freeski.mesh.Camera.look(v3(0.0, -6.0, 2.5), v3(0.0, 0.0, 0.9), 1200.0, 750.0))
+    paint(mut m, r, v3(0.0, 0.0, 1.0), o)
+    m.sorted()
+}
+
+fn rider(g: freeski.Game) -> freeski.ride.Ride {
+    let r = freeski.ride.Ride.new(g.mountain, 0.0, 0.0, 0.0)
+    r.pos = v3(0.0, 0.0, 0.0)
+    move r
+}
+
+fn finite(x: f32) -> bool { std.f32.abs(x) < 1000000.0 }
+
+test "every pose and hat stays within the triangle budget and on finite points" {
+    let g = freeski.Game.new()
+    let r = rider(g)
+    for k in 0..40u64 {
+        r.airborne = k >= 10
+        r.crouch = (k % 3).to_f32() * 0.5
+        r.heading = k.to_f32() * 0.79
+        r.flip = if r.airborne { k.to_f32() * 0.5 } else { 0.0 }
+        r.crash_left = if k % 10 == 9 { 0.8 } else { 0.0 }
+        r.skid = if r.airborne { 0.0 } else { k.to_f32() * 0.14 }
+        r.air_time = if r.airborne { 0.6 } else { 0.0 }
+        r.flip_rate = if k % 2 == 0 { 6.0 } else { 0.0 }
+        r.grab_time = 0.5
+        r.grab = if !r.airborne { .None } else { match k % 5 { 0 => .Safety, 1 => .Mute, 2 => .Tail, 3 => .Japan, _ => .None } }
+        for hat in freeski.look.HATS {
+            let tris = drawn(r, freeski.look.Outfit { hat })
+            assert tris.len() > 1000 && tris.len() <= 4500
+            for t in tris {
+                let (a, b, c) = (t.a.to_array(), t.b.to_array(), t.c.to_array())
+                assert finite(a[0]) && finite(a[1]) && finite(b[0]) && finite(b[1]) && finite(c[0]) && finite(c[1])
+            }
+        }
+    }
+}
+
+test "a chain of joints is followed from end to end without jumps" {
+    let joints = [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 1.0), v3(0.0, 1.0, 0.0)]
+    assert along(joints, 0.0).sub(joints[0]).length() < 0.0001
+    assert along(joints, 3.0).sub(joints[3]).length() < 0.0001
+    for i in 0..300u64 {
+        let step = along(joints, (i + 1).to_f32() * 0.01).sub(along(joints, i.to_f32() * 0.01)).length()
+        assert step > 0.004 && step < 0.0102
+    }
+}
+
+test "light keeps opacity and brightens the side toward the sun" {
+    let cam = freeski.mesh.Camera.look(v3(0.0, -6.0, 2.5), v3(0.0, 0.0, 0.9), 1200.0, 750.0)
+    let ink = shadow(0.5)
+    let sun = freeski.mesh.sun()
+    let (bright, dark) = (light(cam, v3(0.0, 0.0, 1.0), sun, 0.0, 1.0), light(cam, v3(0.0, 0.0, 1.0), sun.times(-1.0), 0.0, 1.0))
+    assert bright.k > dark.k + 0.3
+    assert bright.on(ink).a == ink.a
+}
+
+/// Where the joints are in the world, relative to the skis' place.
+fn joints(r: freeski.ride.Ride, ground: freeski.space.V3) -> [freeski.space.V3; 7] {
+    let s = phase(r, ground)
+    let p = pose(r, ground, s)
+    let f = frame(r, ground, s, p)
+    let at = r.pos.times(-1.0)
+    [f.out(p.hip).add(at), f.out(p.chest).add(at), f.out(p.head).add(at), f.out(p.feet[0]).add(at), f.out(p.feet[1]).add(at), f.out(p.hands[0]).add(at), f.out(p.hands[1]).add(at)]
+}
+
+fn largest_step(a: [freeski.space.V3; 7], b: [freeski.space.V3; 7]) -> f32 {
+    let most: f32 = 0.0
+    for i in 0..7u64 { most = std.f32.max(most, a[i].sub(b[i]).length()) }
+    most
+}
+
+test "the body moves without snapping through jumps, flips and falls" {
+    let g = freeski.Game.new()
+    for drop in 0..freeski.DROPS.len() {
+        g.start(drop)
+        let was = joints(g.ride, v3(0.0, 0.0, 1.0))
+        for i in 0..3600u64 {
+            let c = freeski.ride.Controls { jump: i % 480 < 8 }
+            if g.ride.airborne && g.ride.air_time < 0.9 { match drop % 4 { 0 => c.brake = true, 1 => c.right = true, 2 => c.tuck = true, _ => c.grab = .Mute } }
+            if i % 960 > 600 && !g.ride.airborne { c.tuck = true }
+            if i % 960 > 400 && i % 960 < 470 && !g.ride.airborne { c.brake = true }
+            g.controls = c
+            g.advance(freeski.ride.DT)
+            let now = joints(g.ride, g.mountain.normal(g.ride.pos.x, g.ride.pos.y))
+            let step = largest_step(now, was)
+            // Even an arm thrown out moves less than this in one step. A slow hop may turn the heading as it lands.
+            assert i < 3 || step < 0.25 || g.ride.speed() < 3.0
+            was = now
+        }
+    }
+}
+
+/// A skier halfway through a jump, turned over by `flip`.
+fn flying(g: freeski.Game, flip: f32) -> freeski.ride.Ride {
+    let r = rider(g)
+    r.airborne = true
+    r.air_time = 0.6
+    r.flip = flip
+    r.flip_rate = 5.0
+    r.vel = v3(0.0, 14.0, 0.0)
+    move r
+}
+
+test "a flip turns the body about its middle, which keeps its height" {
+    let g = freeski.Game.new()
+    let up = v3(0.0, 0.0, 1.0)
+    for k in 0..24u64 {
+        let r = flying(g, k.to_f32() * 0.26)
+        let s = phase(r, up)
+        let p = pose(r, up, s)
+        let middle = frame(r, up, s, p).out(p.balance())
+        assert std.f32.abs(middle.z - p.balance().z) < 0.01
+        assert middle.z > 0.6 && middle.z < 1.0
+    }
+}
+
+test "the body curls up in a flip and stretches before the landing" {
+    let g = freeski.Game.new()
+    let up = v3(0.0, 0.0, 1.0)
+    let r = flying(g, 3.0)
+    let tucked = pose(r, up, phase(r, up))
+    r.flip = 6.2
+    r.flip_rate = 0.5
+    r.air_time = 1.2
+    r.vel.z = -5.8
+    let open = pose(r, up, phase(r, up))
+    assert open.hip.z - open.feet[0].z > tucked.hip.z - tucked.feet[0].z + 0.2
+}
+
+test "the outside leg is longer in a turn and both skis stay on the snow" {
+    let g = freeski.Game.new()
+    let up = v3(0.0, 0.0, 1.0)
+    let r = rider(g)
+    r.lean = 1.0
+    let s = phase(r, up)
+    let p = pose(r, up, s)
+    let f = frame(r, up, s, p)
+    assert p.hip.sub(p.feet[0]).length() > p.hip.sub(p.feet[1]).length() + 0.1
+    for foot in p.feet { assert std.f32.abs(f.out(foot).z) < 0.02 }
+}
+
+test "braking turns the skis across the travel" {
+    let g = freeski.Game.new()
+    let up = v3(0.0, 0.0, 1.0)
+    let r = rider(g)
+    r.vel = v3(0.0, 12.0, 0.0)
+    r.skid = 1.3
+    let s = phase(r, up)
+    let f = frame(r, up, s, pose(r, up, s))
+    assert f.ahead.x > 0.9
+    assert f.up.y < -0.2
+}

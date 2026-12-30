@@ -1,0 +1,29 @@
+namespace freeski.save
+
+test "an outfit survives encoding" (seed: u64) {
+    let o = freeski.look.shuffled(seed)
+    assert decode(encode(o)) == o
+}
+
+test "a damaged file keeps defaults for what it cannot read" {
+    assert decode("") == freeski.look.Outfit {}
+    let o = decode("jacket banana\npants 99999999999999999999999\nskin 1\nhat beanie\nskis\n\nx y z")
+    assert o == freeski.look.Outfit { hat: .Beanie }
+}
+
+test "store then load gives the same outfit, and a missing file gives the default" {
+    let vars = std.sys.EnvMap.from([("HOME", "/home/kari"), ("APPDATA", "C:/Users/kari/AppData/Roaming")])?
+    provide { std.sys.Env.Fixed(move vars), std.sys.MemFs } {
+        assert load() == freeski.look.Outfit {}
+        let o = freeski.look.shuffled(7)
+        assert store(o)
+        assert load() == o
+    }
+}
+
+test "without a home folder nothing is stored" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        assert !store(freeski.look.Outfit {})
+        assert load() == freeski.look.Outfit {}
+    }
+}

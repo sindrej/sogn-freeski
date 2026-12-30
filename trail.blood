@@ -1,0 +1,196 @@
+/// Ski tracks and flying snow behind the skier.
+namespace freeski.trail
+
+const MARKS: u64 = 90
+const MARK_GAP: f32 = 0.9
+const PUFFS: u64 = 110
+/// Single grains drawn with each puff.
+const GRAINS: i64 = 7
+
+@derive(Copy)
+struct Mark { at: freeski.space.V3, across: freeski.space.V3, depth: f32, joined: bool }
+
+@derive(Copy)
+struct Puff { at: freeski.space.V3, vel: freeski.space.V3, age: f32, life: f32, size: f32 }
+
+/// The last stretch of tracks and the snow still in the air.
+pub struct Trail {
+    marks: Vec<Mark> = []
+    next_mark: u64 = 0
+    puffs: Vec<Puff> = []
+    next_puff: u64 = 0
+    owed: f32 = 0.0
+    seed: i64 = 0
+    flew: bool = false
+    fell: bool = false
+}
+
+pub fn Trail.new() -> Trail { Trail {} }
+
+/// Track marks and puffs held.
+priv fn held(s: Trail) -> u64 { s.marks.len() + s.puffs.len() }
+
+fn Trail.chance(mut s: Trail) -> f32 {
+    s.seed = (s.seed + 1) % 1000000
+    freeski.terrain.noise(s.seed, 7, 77)
+}
+
+/// Follows the skier for `seconds`: call once a frame after the ride has moved.
+pub fn Trail.update(mut s: Trail, t: freeski.terrain.Terrain, r: freeski.ride.Ride, c: freeski.ride.Controls, seconds: f32) {
+    for p in mut s.puffs {
+        p.age += seconds
+        p.vel = p.vel.times(1.0 - std.f32.min(1.6 * seconds, 1.0)).add(freeski.space.v3(0.0, 0.0, -3.4 * seconds))
+        p.at = p.at.add(p.vel.times(seconds))
+    }
+    let crashed = r.crash_left > 0.0
+    let speed = r.speed()
+    if !r.airborne || crashed {
+        let landed = s.flew && !r.airborne
+        if landed { s.burst(r, 26, 2.6) }
+        if crashed && !s.fell { s.burst(r, 40, 3.6) }
+        let deep = 1.0 - t.groom_at(r.pos.x, r.pos.y)
+        let effort = std.f32.abs(r.lean) * 26.0 + if c.brake { 45.0 } else { 0.0 } + deep * 22.0
+        s.owed += if speed > 3.0 { effort * std.f32.min(speed / 14.0, 1.6) * seconds } else { 0.0 }
+        while s.owed >= 1.0 {
+            s.owed -= 1.0
+            s.throw(r, 1.0 + deep * 0.6)
+        }
+        if !crashed { s.mark(t, r, deep, !s.flew) }
+    }
+    s.flew = r.airborne
+    s.fell = crashed
+}
+
+fn Trail.mark(mut s: Trail, t: freeski.terrain.Terrain, r: freeski.ride.Ride, deep: f32, joined: bool) {
+    if s.marks.len() > 0 && joined {
+        let last = s.marks[(s.next_mark + MARKS - 1) % MARKS % s.marks.len()]
+        if last.at.sub(r.pos).length() < MARK_GAP { return }
+    }
+    let m = mark_under(t, r, deep, joined)
+    if s.marks.len() < MARKS { s.marks.push(m) } else { s.marks[s.next_mark] = m }
+    s.next_mark = (s.next_mark + 1) % MARKS
+}
+
+fn mark_under(t: freeski.terrain.Terrain, r: freeski.ride.Ride, deep: f32, joined: bool) -> Mark {
+    let across = freeski.space.compass(r.heading).cross(t.normal(r.pos.x, r.pos.y)).unit()
+    Mark { at: r.pos, across, depth: 0.45 + deep * 0.35 + std.f32.abs(r.lean) * 0.2, joined }
+}
+
+fn Trail.burst(mut s: Trail, r: freeski.ride.Ride, count: u64, force: f32) {
+    for _ in 0..count {
+        let angle = s.chance() * std.f32.TAU
+        let out = freeski.space.compass(angle).times(force * (0.4 + s.chance()))
+        s.add(r.pos, r.vel.times(0.45).add(out).add(freeski.space.v3(0.0, 0.0, force * (0.4 + 0.5 * s.chance()))), 0.8)
+    }
+}
+
+/// One puff thrown to the outside of the turn, or ahead of skis that brake across the travel.
+fn Trail.throw(mut s: Trail, r: freeski.ride.Ride, size: f32) {
+    let ahead = freeski.space.compass(r.heading)
+    let out = freeski.space.v3(ahead.y, -ahead.x, 0.0).times(-r.lean * 3.4 + (s.chance() - 0.5) * 2.0)
+    let from = r.pos.sub(ahead.times(0.4 + s.chance() * 0.7)).add(freeski.space.v3(0.0, 0.0, 0.1))
+    let across = std.f32.abs(std.f32.sin(r.skid))
+    from = from.add(ahead.times(across * 1.2))
+    out = out.add(ahead.times(across * std.f32.min(r.speed() * 0.85, 10.0)))
+    s.add(from, r.vel.times(0.35).add(out).add(freeski.space.v3(0.0, 0.0, 1.0 + 1.8 * s.chance())), 0.5 * size)
+}
+
+fn Trail.add(mut s: Trail, at: freeski.space.V3, vel: freeski.space.V3, size: f32) {
+    let p = Puff { at, vel, age: 0.0, life: 0.45 + 0.6 * s.chance(), size: size * (0.5 + 0.6 * s.chance()) }
+    if s.puffs.len() < PUFFS { s.puffs.push(p) } else { s.puffs[s.next_puff] = p }
+    s.next_puff = (s.next_puff + 1) % PUFFS
+}
+
+pub fn paint(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, s: Trail, r: freeski.ride.Ride) {
+    shadow(mut m, t, r)
+    let n = s.marks.len()
+    let first = if n < MARKS { 0 } else { s.next_mark }
+    for i in 1..n {
+        let a = s.marks[(first + i - 1) % n]
+        let b = s.marks[(first + i) % n]
+        if !b.joined || !m.cam.sees(b.at, 1.5) { continue }
+        groove(mut m, a, b, a.depth * std.f32.min((i - 1).to_f32() / 25.0, 1.0), b.depth * std.f32.min(i.to_f32() / 25.0, 1.0))
+    }
+    if n > 0 && !r.airborne && r.crash_left <= 0.0 {
+        let last = s.marks[(s.next_mark + MARKS - 1) % MARKS % n]
+        let gap = last.at.sub(r.pos).length()
+        if gap > 0.02 && gap < MARK_GAP * 2.0 { groove(mut m, last, mark_under(t, r, 1.0 - t.groom_at(r.pos.x, r.pos.y), true), last.depth, last.depth) }
+    }
+    for k in 0..s.puffs.len() {
+        let p = s.puffs[k]
+        if p.age >= p.life || !m.cam.sees(p.at, 1.0) { continue }
+        let fade = (1.0 - p.age / p.life) * std.f32.clamp((p.at.sub(m.cam.eye).length() - 1.0) / 3.5, 0.0, 1.0)
+        powder(mut m, p, k.to_i64(), fade)
+    }
+}
+
+/// Where each ski's groove is sampled across, from its left rim to its right.
+const GROOVE: [f32; 5] = [-0.095, -0.045, 0.0, 0.045, 0.095]
+
+/// The grooves of both skis between two marks: packed snow with one wall in the sun and one in shade.
+fn groove(mut m: freeski.mesh.Mesh, a: Mark, b: Mark, from: f32, to: f32) {
+    let light = freeski.mesh.sun().dot(a.across.add(b.across).unit())
+    let shade = ui.Color.from_rgb(0x5f7fb8, 1.0)
+    let glow = ui.Color.from_rgb(0xffffff, 1.0)
+    let packed = ui.Color.from_rgb(0xa3b6d8, 0.6)
+    // The left wall faces right, so it is lit when the sun stands to the right.
+    let (left, right) = (wall(shade, glow, light), wall(shade, glow, -light))
+    let inks = [left.with_alpha(0.0), left, packed, right, right.with_alpha(0.0)]
+    for x in [-0.17f32, 0.17] {
+        for k in 1..GROOVE.len() {
+            let (p, q) = (a.at.add(a.across.times(x + GROOVE[k - 1])), a.at.add(a.across.times(x + GROOVE[k])))
+            let (u, v) = (b.at.add(b.across.times(x + GROOVE[k])), b.at.add(b.across.times(x + GROOVE[k - 1])))
+            let (i, j) = (inks[k - 1], inks[k])
+            m.tri(p, q, u, i.with_alpha(i.a * from), j.with_alpha(j.a * from), j.with_alpha(j.a * to), 2.2)
+            m.tri(p, u, v, i.with_alpha(i.a * from), j.with_alpha(j.a * to), i.with_alpha(i.a * to), 2.2)
+        }
+    }
+}
+
+/// Colour of a groove's wall that meets the sun by `light`, from -1 to 1.
+fn wall(shade: ui.Color, glow: ui.Color, light: f32) -> ui.Color {
+    freeski.mesh.tint(shade, glow, std.f32.clamp(0.5 + light * 1.4, 0.0, 1.0)).with_alpha(0.62)
+}
+
+/// A wisp of powder: a thin, ragged veil with a few grains that spread out as it flies.
+fn powder(mut m: freeski.mesh.Mesh, p: Puff, seed: i64, fade: f32) {
+    let f = p.age / p.life
+    let radius = p.size * (0.3 + 1.0 * f)
+    let sun = freeski.mesh.sun()
+    let core = ui.Color.from_rgb(0xfafcff, 0.42 * fade)
+    let ring: Vec<freeski.space.V3> = Vec.with_capacity(6)
+    let inks: Vec<ui.Color> = Vec.with_capacity(6)
+    for k in 0..6u64 {
+        let (sin, cos) = std.f32.sin_cos((k.to_f32() + 0.6 * freeski.terrain.noise(seed, k.to_i64(), 91)) * std.f32.TAU / 6.0)
+        let out = m.cam.right.times(cos).add(m.cam.up.times(sin))
+        ring.push(p.at.add(out.times(radius * (0.55 + 0.8 * freeski.terrain.noise(seed, k.to_i64(), 92)))))
+        inks.push(freeski.mesh.tint(ui.Color.from_rgb(0xb4c6e4, 0.0), ui.Color.from_rgb(0xffffff, 0.0), std.f32.clamp(0.5 + out.dot(sun), 0.0, 1.0)))
+    }
+    for k in 0..6u64 { m.tri(p.at, ring[k], ring[(k + 1) % 6], core, inks[k], inks[(k + 1) % 6], 2.6) }
+    let grain = ui.Color.from_rgb(0xffffff, std.f32.min(fade * 1.3, 1.0) * 0.9)
+    for k in 0..GRAINS {
+        let (a, b, c) = (freeski.terrain.noise(seed, k, 93) - 0.5, freeski.terrain.noise(seed, k, 94) - 0.5, freeski.terrain.noise(seed, k, 95) - 0.5)
+        let at = p.at.add(freeski.space.v3(a, b, c).times(radius * 2.6 + 0.1))
+        let size = std.f32.min(0.007 + 0.014 * freeski.terrain.noise(seed, k, 96), at.sub(m.cam.eye).length() * 0.0022)
+        m.tri(at.sub(m.cam.right.times(size)), at.add(m.cam.up.times(size * 1.6)), at.add(m.cam.right.times(size)), grain, grain, grain, 2.6)
+    }
+}
+
+/// The skier's shadow, sliding away along the sun's direction with height.
+fn shadow(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, r: freeski.ride.Ride) {
+    let sun = freeski.mesh.sun()
+    let high = std.f32.max(r.pos.z - t.height(r.pos.x, r.pos.y), 0.0)
+    let away = freeski.space.v3(-sun.x / sun.z, -sun.y / sun.z, 0.0)
+    let along = away.unit()
+    let across = freeski.space.v3(along.y, -along.x, 0.0)
+    let mid = r.pos.add(away.times(high + 0.7))
+    let ink = ui.Color.from_rgb(0x35507e, 0.75 / (1.0 + high * 0.12))
+    let core = t.at(mid.x, mid.y)
+    for k in 0..10u64 {
+        let (s0, c0) = std.f32.sin_cos(k.to_f32() * std.f32.TAU / 10.0)
+        let (s1, c1) = std.f32.sin_cos((k.to_f32() + 1.0) * std.f32.TAU / 10.0)
+        let p = mid.add(along.times(c0 * 1.3)).add(across.times(s0 * 0.6))
+        let q = mid.add(along.times(c1 * 1.3)).add(across.times(s1 * 0.6))
+        m.tri(core, t.at(p.x, p.y), t.at(q.x, q.y), ink, ink.with_alpha(0.0), ink.with_alpha(0.0), 2.0)
+    }
+}

@@ -1,0 +1,116 @@
+name: Windows
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_ZIP_SHA256: "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b"
+  BLOOD_CPU: x86-64
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          $base = "https://github.com/anomalyco/blood"
+          Invoke-WebRequest "$base/raw/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD_VERSION -ExpectedSha256 $env:BLOOD_ZIP_SHA256 -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test
+        run: blood test --release
+
+      - name: Build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          blood build --release freeski.main -o dist/sogn-freeski.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\editbin.exe" | Select-Object -First 1
+          & $vs /NOLOGO /SUBSYSTEM:WINDOWS dist/sogn-freeski.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          (Get-FileHash dist/sogn-freeski.exe -Algorithm SHA256).Hash.ToLower() | Set-Content -Encoding ascii dist/version.txt
+          Copy-Item start-sogn-freeski.cmd dist/
+
+      - name: Start the game and take a picture
+        shell: pwsh
+        run: |
+          $game = Start-Process dist/sogn-freeski.exe -PassThru
+          Start-Sleep 15
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $picture = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen(0, 0, 0, 0, $picture.Size)
+          $picture.Save("$pwd\screen.png")
+          if ($game.HasExited) { Write-Error "The game stopped with code $($game.ExitCode)"; exit 1 }
+          if ($game.MainWindowTitle -ne "Sogn Freeski") { Write-Error "No game window: '$($game.MainWindowTitle)'"; exit 1 }
+          Stop-Process $game
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: screen
+          path: screen.png
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: game
+          path: dist
+
+  release:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: game
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v0.1.${{ github.run_number }}" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Sogn Freeski 0.1.${{ github.run_number }}" --latest --generate-notes
+
+  start-file:
+    needs: release
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Install and start twice from the published start file
+        shell: pwsh
+        run: |
+          curl.exe -fsSL -o start.cmd "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/start-sogn-freeski.cmd"
+          $exe = "$env:LOCALAPPDATA\Sogn Freeski\sogn-freeski.exe"
+          $written = @()
+          foreach ($round in 1, 2) {
+            cmd /c start.cmd
+            Start-Sleep 10
+            $game = Get-Process sogn-freeski -ErrorAction SilentlyContinue
+            if (-not $game) { Write-Error "The game is not running after start $round"; exit 1 }
+            $game | Stop-Process
+            $game | Wait-Process -ErrorAction SilentlyContinue
+            $written += (Get-Item $exe).CreationTimeUtc.Ticks
+          }
+          if ($written[0] -ne $written[1]) { Write-Error "The unchanged game was downloaded again"; exit 1 }

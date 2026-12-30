@@ -1,0 +1,85 @@
+/// Height curves traced through a grid of heights.
+namespace freeski.contour
+
+/// Metres of height between curves, and how many curves lie between the bold ones.
+pub const STEP: f32 = 20.0
+const BOLD_EVERY: i64 = 5
+
+/// A square grid of heights, row by row.
+pub struct Grid { pub wide: u64, pub deep: u64, pub heights: Vec<f32> }
+
+/// A short piece of one curve, in grid cells from the first sample.
+@derive(Copy)
+pub struct Piece { pub ax: f32, pub ay: f32, pub bx: f32, pub by: f32, pub z: f32, pub bold: bool }
+
+pub fn trace(g: Grid) -> Vec<Piece> {
+    let out: Vec<Piece> = Vec.new()
+    for j in 0..g.deep - 1 {
+        for i in 0..g.wide - 1 {
+            let at = j * g.wide + i
+            trace_cell(mut out, i.to_f32(), j.to_f32(), [g.heights[at], g.heights[at + 1], g.heights[at + g.wide + 1], g.heights[at + g.wide]])
+        }
+    }
+    move out
+}
+
+/// Corners run around the cell from its first sample.
+fn trace_cell(mut out: Vec<Piece>, x: f32, y: f32, z: [f32; 4]) {
+    let low = std.f32.min(std.f32.min(z[0], z[1]), std.f32.min(z[2], z[3]))
+    let high = std.f32.max(std.f32.max(z[0], z[1]), std.f32.max(z[2], z[3]))
+    let level = std.f32.floor(low / STEP).to_i64() + 1
+    while level.to_f32() * STEP <= high {
+        let h = level.to_f32() * STEP
+        let cuts: [(f32, f32); 4] = [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+        let n: u64 = 0
+        for k in 0..4u64 {
+            let (a, b) = (z[k], z[(k + 1) % 4])
+            if (a < h) == (b < h) { continue }
+            let f = (h - a) / (b - a)
+            cuts[n] = if k == 0 { (x + f, y) } else if k == 1 { (x + 1.0, y + f) } else if k == 2 { (x + 1.0 - f, y + 1.0) } else { (x, y + 1.0 - f) }
+            n += 1
+        }
+        let bold = level % BOLD_EVERY == 0
+        if n == 2 { out.push(piece(cuts[0], cuts[1], h, bold)) }
+        if n == 4 {
+            let middle = (z[0] + z[1] + z[2] + z[3]) * 0.25
+            let turn: u64 = if (middle < h) == (z[0] < h) { 0 } else { 3 }
+            out.push(piece(cuts[turn], cuts[(turn + 1) % 4], h, bold))
+            out.push(piece(cuts[(turn + 2) % 4], cuts[(turn + 3) % 4], h, bold))
+        }
+        level += 1
+    }
+}
+
+fn piece(a: (f32, f32), b: (f32, f32), z: f32, bold: bool) -> Piece { Piece { ax: a.0, ay: a.1, bx: b.0, by: b.1, z, bold } }
+
+/// Adds a straight line as two triangles with smooth sides.
+pub fn line(mut out: Vec<ui.engine.TriInst>, a: (f32, f32), b: (f32, f32), width: f32, ink: ui.Color) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let long = std.f32.hypot(dx, dy)
+    if long < 0.01 { return }
+    let (nx, ny) = (-dy / long * width * 0.5, dx / long * width * 0.5)
+    let (bc, ca, ab) = (ui.engine.TRI_SHARP_BC, ui.engine.TRI_SHARP_CA, ui.engine.TRI_SHARP_AB)
+    out.push(ui.engine.tri_solid(a.0 + nx, a.1 + ny, b.0 + nx, b.1 + ny, b.0 - nx, b.1 - ny, ink, 1.0, ui.engine.NO_CLIP, bc | ca))
+    out.push(ui.engine.tri_solid(a.0 + nx, a.1 + ny, b.0 - nx, b.1 - ny, a.0 - nx, a.1 - ny, ink, 1.0, ui.engine.NO_CLIP, ab | ca))
+}
+
+pub fn ink(bold: bool) -> ui.Color { ui.Color.from_rgb(0x5a3a22, if bold { 0.95 } else { 0.55 }) }
+
+test "curves keep their height and only every fifth is bold" {
+    let heights: Vec<f32> = Vec.new()
+    for j in 0..11u64 { for i in 0..11u64 { heights.push(405.0 + i.to_f32() * 13.0 + j.to_f32() * 7.0) } }
+    let pieces = trace(Grid { wide: 11, deep: 11, heights: move heights })
+    assert pieces.len() > 50
+    for p in pieces {
+        assert std.f32.abs(405.0 + p.ax * 13.0 + p.ay * 7.0 - p.z) < 0.01
+        assert std.f32.abs(405.0 + p.bx * 13.0 + p.by * 7.0 - p.z) < 0.01
+        assert p.bold == (p.z == 500.0 || p.z == 600.0)
+    }
+}
+
+test "a pass between two tops keeps its curves apart" {
+    let split = trace(Grid { wide: 2, deep: 2, heights: [30.0, 0.0, 0.0, 30.0] })
+    assert split.len() == 2
+    for p in split { assert !(p.ax == p.bx && p.ay == p.by) }
+}

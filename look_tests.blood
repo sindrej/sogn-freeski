@@ -1,0 +1,24 @@
+namespace freeski.look
+
+test "every default colour is one the wardrobe offers" {
+    let o = Outfit {}
+    for part in PARTS { assert offers(part, o.ink(part)) }
+}
+
+test "painting changes one part only" {
+    let o = Outfit {}
+    o.apply(.Paint { part: .Pants, ink: 0x3fa34d })
+    assert o == Outfit { pants: 0x3fa34d }
+}
+
+test "a shuffled outfit only uses offered choices" (seed: u64) {
+    let o = shuffled(seed)
+    for part in PARTS { assert offers(part, o.ink(part)) }
+    assert o.skis < SKIS.len()
+}
+
+test "skis outside the shelf are ignored" {
+    let o = Outfit {}
+    o.apply(.Skis(99))
+    assert o.skis == 0
+}

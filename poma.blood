@@ -1,0 +1,113 @@
+/// The masts and hangers of Storetrekket, an old Poma lift with one post per mast.
+namespace freeski.poma
+
+const UP: freeski.space.V3 = freeski.space.V3 { x: 0.0, y: 0.0, z: 1.0 }
+/// How far out the arms reach before the wheels.
+const ARM: f32 = 1.5
+const WHEEL: f32 = 0.38
+/// How far a free hanger reaches below the rope.
+pub const HANG: f32 = 3.1
+const STEEL: u32 = 0x8f8d84
+const RUST: u32 = 0x94552b
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// Paints mast `i`, whose number is also `i`.
+pub fn paint_mast(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, lift: freeski.scenery.Lift, i: u64, away: f32) {
+    let f = freeski.rig.frame_of(lift, i)
+    let tall = f.top.z - t.height(f.top.x, f.top.y)
+    let steel = freeski.scene.aired(rgb(STEEL), away)
+    let last = i == 0 || i + 1 == lift.masts.len()
+    if away > 170.0 {
+        let drops = [freeski.scenery.rope_drop(.Poma, 1.0) + WHEEL, freeski.scenery.rope_drop(.Poma, -1.0) + WHEEL]
+        freeski.rig.far_mast(mut m, f, tall, if last { 0.0 } else { freeski.scenery.POMA_GAUGE }, drops, steel, away)
+        return
+    }
+    freeski.rig.post(mut m, f.at(0.0, 0.0, -tall), f.top, 0.2, 0.15, steel, if away < 60.0 { 12 } else { 7 })
+    if away < 80.0 { freeski.rig.mound(mut m, t, f.at(0.0, 0.0, -tall), 0.2, 0.28) }
+    if last { return }
+    freeski.rig.bar(mut m, f.at(-0.75, 0.0, 0.05), f.at(0.75, 0.0, 0.05), 0.06, steel, true)
+    for side in [-1.0f32, 1.0] { paint_arm(mut m, f, side, steel, away < 80.0) }
+    if away < 80.0 {
+        paint_plate(mut m, f, 2.45 - tall, i)
+        paint_plate(mut m, f, 1.6 - tall, i)
+        m.limb(f.at(-0.24, 0.0, 2.05 - tall), f.at(0.24, 0.0, 2.05 - tall), 0.07, 0.07, rgb(freeski.rig.DARK), 1.2)
+    }
+}
+
+/// A braced double arm that carries two wheels, one after the other along the rope.
+fn paint_arm(mut m: freeski.mesh.Mesh, f: freeski.rig.Frame, side: f32, steel: ui.Color, fine: bool) {
+    let rope = -freeski.scenery.rope_drop(.Poma, side)
+    let high = rope - 0.2
+    let low = high - 0.55
+    let axle = rope - WHEEL
+    for fore in [-0.24f32, 0.24] {
+        freeski.rig.bar(mut m, f.at(0.0, fore, high), f.at(side * ARM, fore, high), 0.05, steel, true)
+        freeski.rig.bar(mut m, f.at(0.0, fore, low), f.at(side * ARM * 0.9, fore, low), 0.05, steel, false)
+        if fine { freeski.rig.bar(mut m, f.at(side * 0.15, fore, low), f.at(side * ARM * 0.85, fore, high), 0.03, steel, false) }
+    }
+    freeski.world.crate(mut m, f.at(side * 0.85, 0.0, low - 0.22), f.out.times(0.55), f.ahead.times(0.3), 0.17, rgb(0x6c6d68))
+    if fine { freeski.rig.cushion(mut m, f.at(side * 0.33, 0.0, low - 0.05), f.at(side * 1.37, 0.0, low - 0.05), f.ahead.times(0.27), 0.08, 1.12) }
+    let mount = rgb(if side < 0.0 { RUST } else { freeski.rig.DARK })
+    freeski.rig.bar(mut m, f.at(side * ARM, 0.0, low), f.at(side * ARM, 0.0, high + 0.2), 0.07, mount, false)
+    freeski.rig.bar(mut m, f.at(side * (ARM + 0.2), -0.45, axle), f.at(side * (ARM + 0.2), 0.45, axle), 0.05, mount, false)
+    freeski.rig.bar(mut m, f.at(side * ARM, 0.0, axle), f.at(side * (ARM + 0.2), 0.0, axle), 0.05, mount, false)
+    for fore in [-0.45f32, 0.45] { freeski.rig.wheel(mut m, f, f.at(side * freeski.scenery.POMA_GAUGE, fore, axle), WHEEL, fine) }
+    if !fine { return }
+    for z in [high, low] { m.limb(f.at(0.0, 0.0, z - 0.06), f.at(0.0, 0.0, z + 0.06), 0.22, 0.22, rgb(freeski.rig.DARK), 1.15) }
+    for fore in [-0.85f32, 0.85] {
+        let hook = [f.at(side * 1.75, fore, axle - 0.25), f.at(side * 2.15, fore, axle - 0.1), f.at(side * 2.25, fore, rope + 0.15), f.at(side * 2.1, fore, rope + 0.4)]
+        for k in 1..4u64 { m.limb(hook[k - 1], hook[k], 0.022, 0.022, rgb(freeski.rig.DARK), 1.2) }
+    }
+}
+
+/// Which of the seven strokes each digit uses: top, upper right, lower right, bottom, lower left, upper left, middle.
+const STROKES: [u32; 10] = [63, 6, 91, 79, 102, 109, 125, 7, 127, 111]
+const STROKE_ENDS: [(f32, f32, f32, f32); 7] = [(0.0, 1.0, 1.0, 1.0), (1.0, 1.0, 1.0, 0.5), (1.0, 0.5, 1.0, 0.0), (0.0, 0.0, 1.0, 0.0), (0.0, 0.5, 0.0, 0.0), (0.0, 1.0, 0.0, 0.5), (0.0, 0.5, 1.0, 0.5)]
+
+/// The white number plate that faces riders on their way up.
+fn paint_plate(mut m: freeski.mesh.Mesh, f: freeski.rig.Frame, z: f32, number: u64) {
+    if f.ahead.dot(m.cam.eye.sub(f.top)) > 0.0 { return }
+    m.quad(f.at(-0.2, -0.23, z), f.at(0.2, -0.23, z), f.at(0.2, -0.23, z + 0.42), f.at(-0.2, -0.23, z + 0.42), rgb(0xf1f1ec), 1.5)
+    let digits: Vec<u64> = if number < 10 { [number] } else { [number / 10, number % 10] }
+    let wide: f32 = 0.12
+    let left = -(digits.len().to_f32() * wide + (digits.len() - 1).to_f32() * 0.06) * 0.5
+    for k in 0..digits.len() {
+        for s in 0..STROKE_ENDS.len() {
+            if (STROKES[digits[k]] >> s.to_u32()) & 1 == 0 { continue }
+            let (ax, ay, bx, by) = STROKE_ENDS[s]
+            let x = left + k.to_f32() * (wide + 0.06)
+            // Seen from below the line, `out` points left.
+            let a = f.at(-(x + ax * wide), -0.24, z + 0.08 + ay * 0.26)
+            let b = f.at(-(x + bx * wide), -0.24, z + 0.08 + by * 0.26)
+            freeski.world.beam(mut m, a, b, 0.035, rgb(0x1b1c1f), 1.7)
+        }
+    }
+}
+
+/// A free hanger: a bent grip, a thin rod and a small round plate.
+pub fn paint_free(mut m: freeski.mesh.Mesh, rope: freeski.space.V3, ahead: freeski.space.V3) {
+    let bend = rope.add(ahead.times(0.12)).add(UP.times(-0.75))
+    let end = rope.add(UP.times(-HANG))
+    let width = freeski.rig.thick(m, rope, 0.035)
+    freeski.world.beam(mut m, rope, bend, width * 1.4, rgb(freeski.rig.DARK), 1.0)
+    freeski.world.cord(mut m, bend, end, 0.035, rgb(0x6d6b64), 1.0, 230.0)
+    paint_seat(mut m, end, UP)
+}
+
+fn paint_seat(mut m: freeski.mesh.Mesh, at: freeski.space.V3, axis: freeski.space.V3) {
+    m.limb(at.sub(axis.times(0.03)), at.add(axis.times(0.03)), 0.17, 0.17, rgb(0x2a2b2e), 1.1)
+}
+
+/// A hanger pulled out by a rider: a thin rod sliding in a thick tube marked with blue tape.
+pub fn paint_pulled(mut m: freeski.mesh.Mesh, rope: freeski.space.V3, seat: freeski.space.V3) {
+    let joint = seat.toward(rope, 0.58)
+    let tube = freeski.rig.thick(m, seat, 0.06)
+    let steel = rgb(0x9a978c)
+    freeski.world.beam(mut m, seat, joint, tube, steel, 1.0)
+    freeski.world.beam(mut m, seat.toward(rope, 0.49), seat.toward(rope, 0.51), tube * 1.08, rgb(0x2f86a8), 1.1)
+    freeski.world.beam(mut m, joint, seat.toward(rope, 0.6), tube * 1.25, rgb(freeski.rig.DARK), 1.1)
+    freeski.world.beam(mut m, joint, seat.toward(rope, 0.9), tube * 0.55, steel, 1.0)
+    freeski.world.beam(mut m, seat.toward(rope, 0.88), rope, tube * 0.8, rgb(freeski.rig.DARK), 1.05)
+    paint_seat(mut m, seat, rope.sub(seat).unit())
+}

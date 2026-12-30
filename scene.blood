@@ -1,0 +1,674 @@
+/// Draws the snow, the rock and the land around them.
+namespace freeski.scene
+
+const HALF: i64 = 28
+const LEVELS: u64 = 11
+const FINEST: f32 = 1.25
+/// The least distance over which the slope of the ground is measured.
+const BUMP_STEP: f32 = 3.0
+const UNKNOWN: f32 = -100000.0
+/// Within this distance bare rock is drawn with rough edges.
+const CRAG_REACH: f32 = 62.0
+/// Sizes of the patches that give distant rock and forest their texture, each twice as wide as the
+/// one before; the first and the metres between its patches.
+const PATCH_SIZES: u64 = 5
+const PATCH_GAP: f32 = 7.75
+/// Pieces of rock in each patch.
+const SHARDS: i64 = 3
+/// Stands of trees in each clump.
+const STANDS: i64 = 2
+/// Metres between the finest ledges in the rock, and how far away those can be seen.
+const LEDGE_GAP: f32 = 2.4
+const LEDGE_REACH: f32 = 23.0
+const LEDGE_LAST: f32 = 200.0
+/// Beyond this distance the shadows under the ledges are too thin to see.
+const LEDGE_SHADE: f32 = 110.0
+/// Metres between the upright cracks in the rock.
+const JOINT_GAP: f32 = 3.4
+/// Grooming ridges are drawn this far from the camera.
+const COMB_REACH: f32 = 38.0
+const COMB_GAP: f32 = 0.41
+const COMB_LANES: i64 = 34
+/// The combed snow of a piste fades out between these distances from its middle.
+const COMB_FULL: f32 = 12.4
+const COMB_END: f32 = 14.2
+/// Past the end of a run its combed snow fades out over this distance.
+const COMB_TAIL: f32 = 6.0
+/// Beyond this distance the forest is a tint on the ground instead of trees.
+pub const TREE_REACH: f32 = 700.0
+
+pub fn haze() -> ui.Color { ui.Color.from_rgb(0xc3d9ec, 1.0) }
+
+/// `ink` faded by the air between it and the camera.
+pub fn aired(ink: ui.Color, distance: f32) -> ui.Color {
+    freeski.mesh.tint(ink, haze(), 0.82 * (1.0 - std.f32.exp(-distance / 13000.0)))
+}
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// Smoothly varying noise with features about `size` metres across.
+pub fn drift(x: f32, y: f32, size: f32, salt: u32) -> f32 {
+    let (u, v) = (x / size, y / size)
+    let (fu, fv) = (std.f32.floor(u), std.f32.floor(v))
+    let (i, j) = (fu.to_i64(), fv.to_i64())
+    let (s, t) = (u - fu, v - fv)
+    let (a, b) = (s * s * (3.0 - 2.0 * s), t * t * (3.0 - 2.0 * t))
+    let low = freeski.terrain.noise(i, j, salt) * (1.0 - a) + freeski.terrain.noise(i + 1, j, salt) * a
+    let high = freeski.terrain.noise(i, j + 1, salt) * (1.0 - a) + freeski.terrain.noise(i + 1, j + 1, salt) * a
+    low * (1.0 - b) + high * b
+}
+
+/// Noise like `drift` together with its slope east and north.
+fn swell(x: f32, y: f32, size: f32, salt: u32) -> (f32, f32, f32) {
+    let (u, v) = (x / size, y / size)
+    let (fu, fv) = (std.f32.floor(u), std.f32.floor(v))
+    let (i, j) = (fu.to_i64(), fv.to_i64())
+    let (s, t) = (u - fu, v - fv)
+    let (a, b) = (s * s * (3.0 - 2.0 * s), t * t * (3.0 - 2.0 * t))
+    let (c00, c10) = (freeski.terrain.noise(i, j, salt), freeski.terrain.noise(i + 1, j, salt))
+    let (c01, c11) = (freeski.terrain.noise(i, j + 1, salt), freeski.terrain.noise(i + 1, j + 1, salt))
+    let (low, high) = (c00 + (c10 - c00) * a, c01 + (c11 - c01) * a)
+    let east = ((c10 - c00) * (1.0 - b) + (c11 - c01) * b) * 6.0 * s * (1.0 - s) / size
+    (low + (high - low) * b, east, (high - low) * 6.0 * t * (1.0 - t) / size)
+}
+
+@derive(Copy)
+struct Dot { at: freeski.space.V3, ink: ui.Color, live: bool, rock: f32 = 0.0, n: freeski.space.V3 = freeski.space.V3 {}, away: f32 = 0.0, layer: f32 = 0.0, joint: f32 = 0.0 }
+
+/// How clearly features `size` metres across can be drawn from a distance.
+fn resolved(size: f32, away: f32) -> f32 { std.f32.clamp(2.0 - away / (size * 9.0), 0.0, 1.0) }
+
+/// Snow in sunlight before the air fades it: smooth where groomed, wind-shaped where loose, cool in
+/// the shade and warm in the sun.
+pub fn snow_ink(at: freeski.space.V3, n: freeski.space.V3, groomed: f32, away: f32) -> ui.Color {
+    if at.z < 1.0 { return freeski.mesh.shade(rgb(0x4b6f8f), n) }
+    let loose = 1.0 - 0.82 * groomed
+    let (east, north, high) = (0.0f32, 0.0f32, 0.0f32)
+    let broad = resolved(19.0, away) * loose
+    if broad > 0.0 {
+        let (h, e, k) = swell(at.x, at.y, 19.0, 21)
+        east += e * 2.4 * broad
+        north += k * 2.4 * broad
+        high += (h - 0.5) * 1.4 * broad
+    }
+    let wavy = resolved(7.0, away) * loose
+    if wavy > 0.0 {
+        let (h, e, k) = swell(at.x + at.y * 0.35, at.y * 1.6 - at.x * 0.55, 7.0, 22)
+        east += (e - k * 0.55) * 0.6 * wavy
+        north += (e * 0.35 + k * 1.6) * 0.6 * wavy
+        high += (h - 0.5) * 0.6 * wavy
+    }
+    let fine = resolved(2.8, away) * (1.0 - groomed)
+    if fine > 0.0 {
+        let (_, e, k) = swell(at.x + at.y * 0.4, at.y * 1.7 - at.x * 0.7, 2.8, 23)
+        east += (e - k * 0.7) * 0.1 * fine
+        north += (e * 0.4 + k * 1.7) * 0.1 * fine
+    }
+    let turned = freeski.space.v3(n.x - east * n.z, n.y - north * n.z, n.z).unit()
+    let facing = std.f32.clamp((turned.dot(freeski.mesh.sun()) + 0.06) / 0.98, 0.0, 1.0)
+    let lit = if facing < 0.7 { freeski.mesh.tint(rgb(0x6f8abf), rgb(0xdbe2ef), facing / 0.7) } else { freeski.mesh.tint(rgb(0xdbe2ef), rgb(0xfcfaf6), (facing - 0.7) / 0.3) }
+    let rim = groomed * (1.0 - groomed) * 4.0
+    let k = (0.84 + 0.12 * n.z + 0.04 * groomed) * (1.0 + 0.1 * high) * (1.0 - 0.07 * rim)
+    ui.Color { r: lit.r * k, g: lit.g * k, b: lit.b * (0.25 + 0.75 * k), a: 1.0 }
+}
+
+/// A shaded line in the snow that is darkest in the middle and gone beyond `reach` metres.
+pub fn crease(mut m: freeski.mesh.Mesh, a: freeski.space.V3, b: freeski.space.V3, width: f32, depth: f32, reach: f32, lift: f32) {
+    if !m.cam.sees(a.toward(b, 0.5), b.sub(a).length() * 0.6) { return }
+    let (ia, ib) = (crease_ink(m, a, depth, reach), crease_ink(m, b, depth, reach))
+    if ia.a + ib.a <= 0.0 { return }
+    let out = b.sub(a).cross(freeski.space.v3(0.0, 0.0, 1.0)).unit().times(width)
+    let (ea, eb) = (ia.with_alpha(0.0), ib.with_alpha(0.0))
+    for side in [out, out.times(-1.0)] {
+        m.tri(a, a.add(side), b.add(side), ia, ea, eb, lift)
+        m.tri(a, b.add(side), b, ia, eb, ib, lift)
+    }
+}
+
+fn crease_ink(m: freeski.mesh.Mesh, at: freeski.space.V3, depth: f32, reach: f32) -> ui.Color {
+    let away = at.sub(m.cam.eye).length()
+    ui.Color.from_rgb(0x86a2cc, depth * std.f32.max(1.0 - away / reach, 0.0))
+}
+
+/// One combed ridge between two points: its flank away from the sun is shaded, the other barely.
+pub fn ridge(mut m: freeski.mesh.Mesh, a: freeski.space.V3, b: freeski.space.V3, width: f32, depth_a: f32, depth_b: f32, lift: f32) {
+    let out = b.sub(a).cross(freeski.space.v3(0.0, 0.0, 1.0)).unit()
+    let lean = out.x * freeski.mesh.sun().x + out.y * freeski.mesh.sun().y
+    for side in [-1.0f32, 1.0] {
+        let k = 0.5 - 0.62 * side * lean
+        let (ia, ib) = (ui.Color.from_rgb(0x7f9ac8, depth_a * k), ui.Color.from_rgb(0x7f9ac8, depth_b * k))
+        let far = out.times(width * side)
+        m.tri(a, a.add(far), b.add(far), ia, ia.with_alpha(0.0), ib.with_alpha(0.0), lift)
+        m.tri(a, b.add(far), b, ia, ib.with_alpha(0.0), ib, lift)
+    }
+}
+
+/// One corner of the ground at `at`; `rise` is how much higher the snow is `step` metres east and north.
+fn snow(t: freeski.terrain.Terrain, eye: freeski.space.V3, at: freeski.space.V3, cell: f32, step: f32, rise: (f32, f32)) -> Dot {
+    let (dx, dy) = (rise.0 / step, rise.1 / step)
+    let n = freeski.space.v3(-dx, -dy, 1.0).unit()
+    let away = at.sub(eye).length()
+    let home = at.x > 0.0 && at.y > 0.0 && at.x < 3600.0 && at.y < 3600.0
+    let groomed = if home { t.piste_at(at.x, at.y) } else { 0.0 }
+    let lit = snow_ink(at, n, groomed, away)
+    let rock = if !home { std.f32.clamp((0.8 - n.z) * 6.0, 0.0, 0.9) } else if cell < 30.0 { rock_near(t, at, cell) } else { std.f32.min(t.far_rock_at(at.x, at.y) * 1.6, 1.0) }
+    if rock > 0.0 {
+        let torn = std.f32.clamp(rock * 1.5 + (drift(at.x, at.y, 9.0, 24) - 0.5) * 1.2 * std.f32.min(rock * 4.0, 1.0), 0.0, 1.0)
+        // Wide cells average rock with snow, so their edges are drawn sharper.
+        if cell > 4.0 { torn = std.f32.clamp((torn - 0.3) * 2.2, 0.0, 1.0) }
+        lit = freeski.mesh.tint(lit, cliff_ink(at, n), torn)
+        rock = torn
+    }
+    let closed = if home { t.wood_at(at.x, at.y) * 0.92 } else { std.f32.clamp((820.0 - at.z) / 330.0, 0.0, 0.92) }
+    let wood = closed * (1.0 - rock * 0.7) * std.f32.clamp((away - 80.0) / (TREE_REACH - 80.0), 0.0, 1.0)
+    if wood > 0.0 && at.z > 175.0 && groomed < 0.9 {
+        let patch = std.f32.clamp(drift(at.x, at.y, 60.0 + cell * 1.5, 25) * 1.9 - 0.2, 0.3, 1.0)
+        lit = freeski.mesh.tint(lit, freeski.mesh.shade(rgb(0x2c473f), n), wood * patch * (1.0 - groomed))
+    }
+    let dot = Dot { at, ink: aired(lit, away), live: true, rock, n, away }
+    if rock <= 0.0 || cell > 24.0 { return dot }
+    let rough = rock * std.f32.clamp((CRAG_REACH - away) / 20.0, 0.0, 1.0)
+    let bump = freeski.terrain.noise((at.x * 2.0).to_i64(), (at.y * 2.0).to_i64(), 26) - 0.5
+    dot.at = at.add(n.times(bump * 0.3 * rough))
+    dot.layer = (at.z + at.x * 0.16 - at.y * 0.07 + 9.0 * drift(at.x, at.y, 70.0, 40) + 1.3 * drift(at.x, at.y, 13.0, 44)) / LEDGE_GAP
+    dot.joint = (at.x * 0.93 + at.y * 0.36 + 3.0 * drift(at.x, at.z, 11.0, 42)) / JOINT_GAP
+    dot
+}
+
+/// Bare rock around a point, averaged when the cells are too wide to show single outcrops.
+fn rock_near(t: freeski.terrain.Terrain, at: freeski.space.V3, cell: f32) -> f32 {
+    if cell < 6.0 { return t.rock_at(at.x, at.y) }
+    let e = cell * 0.3
+    (t.rock_at(at.x - e, at.y - e) + t.rock_at(at.x + e, at.y - e) + t.rock_at(at.x - e, at.y + e) + t.rock_at(at.x + e, at.y + e)) * 0.25
+}
+
+/// Dark, wet rock with rusty streaks that run down it.
+fn cliff_ink(at: freeski.space.V3, n: freeski.space.V3) -> ui.Color {
+    let streak = drift(at.x + at.y * 0.3, at.z * 0.22, 5.0, 27) * 0.6 + drift(at.x, at.y, 26.0, 30) * 0.4
+    let rust = std.f32.clamp(streak * 3.4 - 1.75, 0.0, 1.0)
+    let band = drift(at.z * 1.7, (at.x + at.y) * 0.12, 4.0, 28)
+    let ink = freeski.mesh.tint(freeski.mesh.tint(rgb(0x23262c), rgb(0x55565a), band), rgb(0x6b4a30), rust * 0.7)
+    freeski.mesh.shade(ink, n)
+}
+
+/// One triangle of ground; bare rock breaks into blocks between ledges and cracks.
+fn face(mut m: freeski.mesh.Mesh, a: Dot, b: Dot, c: Dot, cell: f32, sink: f32) {
+    let rock = (a.rock + b.rock + c.rock) / 3.0
+    if cell > 24.0 || rock < 0.3 { m.tri(a.at, b.at, c.at, a.ink, b.ink, c.ink, -sink); return }
+    let away = (a.away + b.away + c.away) / 3.0
+    let tone = std.f32.clamp((CRAG_REACH * 1.6 - away) / 40.0, 0.0, 1.0) * std.f32.min((rock - 0.3) * 3.0, 1.0)
+    if tone > 0.0 {
+        let layer = std.f32.floor((a.layer + b.layer + c.layer) / 3.0).to_i64()
+        let joint = std.f32.floor((a.joint + b.joint + c.joint) / 3.0).to_i64()
+        let n = b.at.sub(a.at).cross(c.at.sub(a.at)).unit()
+        let lit = 0.18 * (n.dot(freeski.mesh.sun()) - (a.n.dot(freeski.mesh.sun()) + b.n.dot(freeski.mesh.sun()) + c.n.dot(freeski.mesh.sun())) / 3.0)
+        let k = 1.0 + tone * (0.9 * (freeski.terrain.noise(joint, layer, 29) - 0.45) + lit)
+        m.tri(a.at, b.at, c.at, dimmed(a.ink, k), dimmed(b.ink, k), dimmed(c.ink, k), -sink)
+    } else { m.tri(a.at, b.at, c.at, a.ink, b.ink, c.ink, -sink) }
+    if away > LEDGE_LAST || b.at.sub(a.at).cross(c.at.sub(a.at)).dot(m.cam.eye.sub(a.at)) <= 0.0 { return }
+    ledges(mut m, a, b, c, away, sink)
+    if away < CRAG_REACH * 0.7 { cracks(mut m, a, b, c, sink) }
+}
+
+fn dimmed(ink: ui.Color, k: f32) -> ui.Color { ui.Color { r: ink.r * k, g: ink.g * k, b: ink.b * k, a: ink.a } }
+
+/// The point between two corners where a value passes `level`.
+fn meet(a: Dot, b: Dot, from: f32, to: f32, level: f32) -> Dot {
+    let f = std.f32.clamp((level - from) / (to - from), 0.0, 1.0)
+    Dot { at: a.at.toward(b.at, f), ink: freeski.mesh.tint(a.ink, b.ink, f), live: true, rock: a.rock + (b.rock - a.rock) * f, n: a.n.toward(b.n, f), away: a.away + (b.away - a.away) * f, layer: a.layer + (b.layer - a.layer) * f }
+}
+
+/// Where the line of equal value `level` cuts a triangle.
+fn cut(a: Dot, b: Dot, c: Dot, va: f32, vb: f32, vc: f32, level: f32) -> Option<(Dot, Dot)> {
+    let (ha, hb, hc) = (va >= level, vb >= level, vc >= level)
+    if ha == hb && hb == hc { .None }
+    else if hb == hc { .Some((meet(a, b, va, vb, level), meet(a, c, va, vc, level))) }
+    else if ha == hc { .Some((meet(b, a, vb, va, level), meet(b, c, vb, vc, level))) }
+    else { .Some((meet(c, a, vc, va, level), meet(c, b, vc, vb, level))) }
+}
+
+/// The ledges that cross a triangle; only every second, fourth and so on remains farther away.
+fn ledges(mut m: freeski.mesh.Mesh, a: Dot, b: Dot, c: Dot, away: f32, sink: f32) {
+    let (apart, reach) = (1.0f32, LEDGE_REACH)
+    while away > reach { apart *= 2.0; reach *= 2.0 }
+    let top = std.f32.max(a.layer, std.f32.max(b.layer, c.layer))
+    let level = std.f32.ceil(std.f32.min(a.layer, std.f32.min(b.layer, c.layer)) / apart) * apart
+    while level <= top {
+        if cut(a, b, c, a.layer, b.layer, c.layer, level) is .Some((p, q)) {
+            let (step, span) = (apart, reach)
+            while step < 32.0 && std.f32.floor(level / (step * 2.0)) * step * 2.0 == level { step *= 2.0; span *= 2.0 }
+            ledge(mut m, p, q, span, sink)
+        }
+        level += apart
+    }
+}
+
+/// Snow lying on a ledge and the shadow under its edge.
+fn ledge(mut m: freeski.mesh.Mesh, p: Dot, q: Dot, reach: f32, sink: f32) {
+    let (show_a, show_b) = (shown(p, reach), shown(q, reach))
+    if show_a + show_b <= 0.05 { return }
+    let (a, b) = (shelf(p, show_a), shelf(q, show_b))
+    let lift = 0.5 - sink
+    if a.dark.a + b.dark.a > 0.05 {
+        m.tri(a.lip, a.foot, b.foot, a.dark, a.dark.with_alpha(0.0), b.dark.with_alpha(0.0), lift)
+        m.tri(a.lip, b.foot, b.lip, a.dark, b.dark.with_alpha(0.0), b.dark, lift)
+    }
+    if a.snow.a + b.snow.a <= 0.05 { return }
+    m.tri(a.lip, a.back, b.back, a.snow, a.snow.with_alpha(0.0), b.snow.with_alpha(0.0), lift)
+    m.tri(a.lip, b.back, b.lip, a.snow, b.snow.with_alpha(0.0), b.snow, lift)
+}
+
+struct Shelf { lip: freeski.space.V3, back: freeski.space.V3, foot: freeski.space.V3, snow: ui.Color, dark: ui.Color }
+
+/// How clearly a ledge that is visible out to `reach` shows at a point.
+fn shown(p: Dot, reach: f32) -> f32 {
+    std.f32.clamp((p.rock - 0.3) * 3.0, 0.0, 1.0) * std.f32.clamp((0.84 - p.n.z) * 8.0, 0.0, 1.0) * std.f32.clamp((std.f32.min(reach, LEDGE_LAST) - p.away) / (reach * 0.4), 0.0, 1.0)
+}
+
+fn shelf(p: Dot, show: f32) -> Shelf {
+    let wide = std.f32.clamp(p.away / 50.0, 1.0, 5.0)
+    let load = std.f32.clamp(drift(p.at.x, p.at.y, 4.5, 41) * 2.6 - 0.75, 0.0, 1.0)
+    let up = freeski.space.v3(0.0, 0.0, 1.0).sub(p.n.times(p.n.z)).unit()
+    let lip = p.at.add(p.n.times(0.16 * wide * show))
+    Shelf {
+        lip, back: p.at.add(up.times((0.25 + 0.75 * load) * wide)), foot: p.at.sub(up.times((0.45 + 0.5 * (1.0 - load)) * wide))
+        snow: rgb(0xd9e3f2).with_alpha(show * load * 0.95 * std.f32.clamp((p.rock - 0.45) * 3.0, 0.0, 1.0)), dark: rgb(0x12151b).with_alpha(show * (0.35 + 0.4 * load) * std.f32.clamp((LEDGE_SHADE - p.away) / 60.0, 0.0, 1.0) * std.f32.clamp((p.rock - 0.6) * 3.5, 0.0, 1.0))
+    }
+}
+
+/// Upright cracks that run from one ledge to the next, so the rock breaks into blocks.
+fn cracks(mut m: freeski.mesh.Mesh, a: Dot, b: Dot, c: Dot, sink: f32) {
+    let top = std.f32.max(a.joint, std.f32.max(b.joint, c.joint))
+    let level = std.f32.ceil(std.f32.min(a.joint, std.f32.min(b.joint, c.joint)))
+    while level <= top {
+        if cut(a, b, c, a.joint, b.joint, c.joint, level) is .Some((p, q)) {
+            let layer = std.f32.floor((p.layer + q.layer) * 0.5).to_i64()
+            if freeski.terrain.noise(level.to_i64(), layer, 43) > 0.4 {
+                let side = q.at.sub(p.at).cross(p.n).unit().times(0.32)
+                let (ip, iq) = (crack_ink(p), crack_ink(q))
+                m.tri(p.at, p.at.add(side), q.at.add(side), ip, ip.with_alpha(0.0), iq.with_alpha(0.0), 0.4 - sink)
+                m.tri(p.at, q.at.add(side), q.at, ip, iq.with_alpha(0.0), iq, 0.4 - sink)
+            }
+        }
+        level += 1.0
+    }
+}
+
+fn crack_ink(p: Dot) -> ui.Color {
+    ui.Color.from_rgb(0x0b0d12, 0.8 * std.f32.clamp((p.rock - 0.4) * 3.0, 0.0, 1.0) * std.f32.clamp((CRAG_REACH * 0.7 - p.away) / 20.0, 0.0, 1.0))
+}
+
+/// Broken rock and clumps of forest beyond those drawn piece by piece. Their size doubles with
+/// distance, and each size fades in as the next smaller one fades out, so nothing jumps.
+fn far_texture(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, s: freeski.scenery.Scenery) {
+    let eye = m.cam.eye
+    let flat = freeski.space.v3(m.cam.ahead.x, m.cam.ahead.y, 0.0).unit()
+    let spread = m.cam.w * 0.5 / m.cam.focal * 1.1
+    let gap = PATCH_GAP
+    for _ in 0..PATCH_SIZES {
+        let (from, to) = (gap * 20.0, gap * 42.0)
+        let (ci, cj) = (std.f32.floor(eye.x / gap).to_i64(), std.f32.floor(eye.y / gap).to_i64())
+        for j in cj - 42..=cj + 42 {
+            for i in ci - 42..=ci + 42 {
+                let (dx, dy) = ((i.to_f32() + 0.5) * gap - eye.x, (j.to_f32() + 0.5) * gap - eye.y)
+                let depth = dx * flat.x + dy * flat.y
+                if depth < from * 0.6 || std.f32.abs(dx * flat.y - dy * flat.x) > depth * spread + gap * 2.0 { continue }
+                let x = (i.to_f32() + freeski.terrain.noise(i, j, 62)) * gap
+                let y = (j.to_f32() + freeski.terrain.noise(i, j, 63)) * gap
+                let away = std.f32.hypot(x - eye.x, y - eye.y)
+                if away < from || away > to { continue }
+                let fade = std.f32.min(std.f32.min((away - from) / (gap * 6.0), (to - away) / (gap * 12.0)), 1.0)
+                let chance = freeski.terrain.noise(i, j, 64)
+                let home = x > 0.0 && y > 0.0 && x < 3600.0 && y < 3600.0
+                let rock = if home { rock_near(t, freeski.space.v3(x, y, 0.0), gap) } else { 0.0 }
+                if rock > 0.25 { crag(mut m, t, x, y, gap, fade * std.f32.min((rock - 0.25) * 3.0, 1.0), chance, away) }
+                else if from >= TREE_REACH * 0.85 { clump(mut m, t, s, x, y, gap, fade, chance, away) }
+            }
+        }
+        gap *= 2.0
+    }
+}
+
+/// Dark, angular pieces of rock with thin ledges of snow between them.
+fn crag(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, x: f32, y: f32, gap: f32, fade: f32, chance: f32, away: f32) {
+    let z = t.ground(x, y)
+    let e = gap * 0.5
+    let (east, north) = ((t.ground(x + e, y) - z) / e, (t.ground(x, y + e) - z) / e)
+    let n = freeski.space.v3(-east, -north, 1.0).unit()
+    let mid = freeski.space.v3(x, y, z)
+    if n.dot(m.cam.eye.sub(mid)) <= 0.0 { return }
+    let (cos, sin) = tangent(east, north)
+    let stone = cliff_ink(mid, n)
+    let seed = (chance * 65536.0).to_i64()
+    for k in 0..SHARDS {
+        let (a, b, c) = (freeski.terrain.noise(seed, k, 67), freeski.terrain.noise(seed, k, 68), freeski.terrain.noise(seed, k, 69))
+        let snowy = k == 0
+        let core = aired(if snowy { rgb(0xd9e3f2) } else { dimmed(stone, 0.45 + 0.9 * c) }, away).with_alpha(fade * if snowy { 0.85 } else { 0.7 })
+        let long = gap * (0.25 + 0.3 * a)
+        let tall = if snowy { gap * 0.05 } else { gap * (0.12 + 0.2 * b) }
+        let (u, v) = ((b - 0.5) * gap, (c - 0.5) * gap * 0.8)
+        let left = spot(x, y, z, east, north, cos, sin, u - long, v + tall * (a - 0.5))
+        let right = spot(x, y, z, east, north, cos, sin, u + long, v)
+        let top = spot(x, y, z, east, north, cos, sin, u + long * (a - 0.5), v + tall)
+        let low = spot(x, y, z, east, north, cos, sin, u + long * (c - 0.5), v - tall)
+        m.tri(left, right, top, core.with_alpha(core.a * 0.3), core.with_alpha(core.a * 0.3), core, gap * 0.4)
+        m.tri(left, low, right, core.with_alpha(core.a * 0.3), core, core.with_alpha(core.a * 0.3), gap * 0.4)
+    }
+}
+
+/// A few irregular stands of dark forest, or of snow where the forest is open.
+fn clump(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, s: freeski.scenery.Scenery, x: f32, y: f32, gap: f32, fade: f32, chance: f32, away: f32) {
+    let dense = std.f32.clamp(drift(x, y, gap * 3.5, 66) * 1.8 - 0.25, 0.25, 1.0)
+    let home = x > 0.0 && y > 0.0 && x < 3600.0 && y < 3600.0
+    if home && (t.piste_at(x, y) > 0.02 || t.far_rock_at(x, y) > 0.2) { return }
+    let z = s.height(t, x, y)
+    let closed = if home { t.wood_at(x, y) } else { std.f32.clamp((820.0 - z) / 330.0, 0.0, 1.0) }
+    if closed < 0.08 || z < 175.0 { return }
+    let e = gap * 0.5
+    let (east, north) = ((s.height(t, x + e, y) - z) / e, (s.height(t, x, y + e) - z) / e)
+    let n = freeski.space.v3(-east, -north, 1.0).unit()
+    if n.dot(m.cam.eye.sub(freeski.space.v3(x, y, z))) <= 0.0 { return }
+    let (cos, sin) = tangent(east, north)
+    for k in 0..STANDS {
+        let seed = (chance * 65536.0).to_i64()
+        let (a, b, c) = (freeski.terrain.noise(seed, k, 67), freeski.terrain.noise(seed, k, 68), freeski.terrain.noise(seed, k, 69))
+        let open = c > 0.6 + closed * 0.3
+        let ink = if open { snow_ink(freeski.space.v3(x, y, z), n, 0.0, away) } else { freeski.mesh.shade(freeski.mesh.tint(rgb(0x1c332d), rgb(0x3b5148), a), n) }
+        let core = aired(ink, away).with_alpha(fade * dense * if open { 0.4 } else { 0.3 + 0.32 * closed })
+        let (u, v) = ((a - 0.5) * gap, (b - 0.5) * gap)
+        let (long, wide) = (gap * (0.14 + 0.3 * c), gap * (0.11 + 0.18 * a))
+        let left = spot(x, y, z, east, north, cos, sin, u - long, v - wide * b)
+        let right = spot(x, y, z, east, north, cos, sin, u + long * (0.6 + a), v - wide * 0.5)
+        let top = spot(x, y, z, east, north, cos, sin, u + long * (b - 0.5), v + wide)
+        m.tri(left, right, top, core.with_alpha(0.0), core.with_alpha(core.a * 0.35), core, 20.0)
+    }
+}
+
+/// The level direction along a slope that rises `east` and `north`.
+fn tangent(east: f32, north: f32) -> (f32, f32) {
+    let grade = std.f32.max(std.f32.hypot(east, north), 0.001)
+    (north / grade, -east / grade)
+}
+
+/// A point on the slope, `u` metres along the level direction and `v` metres up from its middle.
+fn spot(x: f32, y: f32, z: f32, east: f32, north: f32, cos: f32, sin: f32, u: f32, v: f32) -> freeski.space.V3 {
+    let (dx, dy) = (u * cos - v * sin, u * sin + v * cos)
+    freeski.space.v3(x + dx, y + dy, z + east * dx + north * dy)
+}
+
+/// How much deeper into the view the ground lies because the camera looks down on it.
+fn view_drop(cam: freeski.mesh.Camera, t: freeski.terrain.Terrain, s: freeski.scenery.Scenery, flat: freeski.space.V3) -> f32 {
+    let drop: f32 = 0.0
+    for away in [0.0f32, 15.0, 40.0, 90.0, 180.0] {
+        drop = std.f32.max(drop, cam.eye.z - s.height(t, cam.eye.x + flat.x * away, cam.eye.y + flat.y * away))
+    }
+    drop * std.f32.max(-cam.ahead.z, 0.0)
+}
+
+/// Height at a corner of the current ring, looked up only the first time.
+fn recall(mut known: Vec<f32>, t: freeski.terrain.Terrain, s: freeski.scenery.Scenery, i: i64, j: i64, x: f32, y: f32) -> f32 {
+    let at = ((j + HALF) * (HALF * 2 + 2) + i + HALF).to_u64()
+    if known[at] == UNKNOWN { known[at] = s.height(t, x, y) }
+    known[at]
+}
+
+/// Square rings of cells that double in size with distance from the camera.
+pub fn paint_snow(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, s: freeski.scenery.Scenery) {
+    let eye = m.cam.eye
+    let side = (HALF * 2 + 1).to_u64()
+    let flat = freeski.space.v3(m.cam.ahead.x, m.cam.ahead.y, 0.0).unit()
+    let spread = m.cam.w * 0.5 / m.cam.focal * 1.25
+    let below = view_drop(m.cam, t, s, flat)
+    let dots: Vec<Dot> = Vec.with_capacity(side * side)
+    let known: Vec<f32> = Vec.with_capacity((side + 1) * (side + 1))
+    let hole: Option<(f32, f32, f32)> = .None
+    let cell = FINEST
+    for level in 0..LEVELS {
+        let ox = std.f32.floor(eye.x / (cell * 2.0)) * cell * 2.0
+        let oy = std.f32.floor(eye.y / (cell * 2.0)) * cell * 2.0
+        // Sorting the ground slightly farther away keeps tracks and trees on top of their own cell.
+        let sink = std.f32.clamp(cell * 0.85, 2.2, 40.0)
+        let seam = level + 1 < LEVELS
+        dots.clear()
+        known.clear()
+        for _ in 0..(side + 1) * (side + 1) { known.push(UNKNOWN) }
+        for j in -HALF..=HALF {
+            for i in -HALF..=HALF {
+                let (x, y) = (ox + i.to_f32() * cell, oy + j.to_f32() * cell)
+                let depth = (x - eye.x) * flat.x + (y - eye.y) * flat.y
+                let off = std.f32.abs((x - eye.x) * flat.y - (y - eye.y) * flat.x)
+                let hidden = depth < -4.0 * cell || off > (std.f32.max(depth, 0.0) + below) * spread + 5.0 * cell
+                if hidden || inner(hole, x, y, cell * 1.5) {
+                    dots.push(Dot { at: freeski.space.v3(x, y, 0.0), ink: haze(), live: false })
+                    continue
+                }
+                let z = if seam && (i == HALF || i == -HALF) && j % 2 != 0 {
+                    (s.height(t, x, y - cell) + s.height(t, x, y + cell)) * 0.5
+                } else if seam && (j == HALF || j == -HALF) && i % 2 != 0 {
+                    (s.height(t, x - cell, y) + s.height(t, x + cell, y)) * 0.5
+                } else {
+                    recall(mut known, t, s, i, j, x, y)
+                }
+                let rise = if cell < BUMP_STEP {
+                    (s.height(t, x + BUMP_STEP, y) - z, s.height(t, x, y + BUMP_STEP) - z)
+                } else {
+                    (recall(mut known, t, s, i + 1, j, x + cell, y) - z, recall(mut known, t, s, i, j + 1, x, y + cell) - z)
+                }
+                dots.push(snow(t, eye, freeski.space.v3(x, y, z), cell, std.f32.max(cell, BUMP_STEP), rise))
+            }
+        }
+        for j in 0..side - 1 {
+            for i in 0..side - 1 {
+                let a = dots[j * side + i]
+                let b = dots[j * side + i + 1]
+                let c = dots[(j + 1) * side + i + 1]
+                let d = dots[(j + 1) * side + i]
+                if !a.live || !b.live || !c.live || !d.live { continue }
+                if inner(hole, a.at.x + cell * 0.5, a.at.y + cell * 0.5, 0.0) { continue }
+                if !m.cam.sees(a.at.toward(c.at, 0.5), cell * 0.8 + std.f32.abs(a.at.z - c.at.z)) { continue }
+                face(mut m, a, b, c, cell, sink)
+                face(mut m, a, c, d, cell, sink)
+            }
+        }
+        hole = .Some((ox, oy, HALF.to_f32() * cell))
+        cell *= 2.0
+    }
+    far_texture(mut m, t, s)
+}
+
+/// True when a point lies inside the finer ring by more than `margin`.
+fn inner(hole: Option<(f32, f32, f32)>, x: f32, y: f32, margin: f32) -> bool {
+    if hole is .Some((hx, hy, reach)) { std.f32.abs(x - hx) < reach - margin && std.f32.abs(y - hy) < reach - margin } else { false }
+}
+
+/// Grooming ridges along the pistes, wind-carved crests in loose snow and glitter, close to the camera.
+pub fn paint_detail(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, s: freeski.scenery.Scenery) {
+    let eye = m.cam.eye
+    paint_combed(mut m, t)
+    glitter(mut m, t)
+    let (ci, cj) = (std.f32.floor(eye.x / 2.6).to_i64(), std.f32.floor(eye.y / 2.6).to_i64())
+    for j in cj - 15..=cj + 15 {
+        for i in ci - 15..=ci + 15 {
+            if freeski.terrain.noise(i, j, 31) > 0.5 { continue }
+            let x = (i.to_f32() + freeski.terrain.noise(i, j, 32)) * 2.6
+            let y = (j.to_f32() + freeski.terrain.noise(i, j, 33)) * 2.6
+            let away = std.f32.hypot(x - eye.x, y - eye.y)
+            if away > 38.0 || !freeski.terrain.inside(x, y) || t.groom_at(x, y) > 0.35 || t.rock_at(x, y) > 0.04 { continue }
+            if !m.cam.sees(t.at(x, y), 1.5) { continue }
+            crest(mut m, t, x, y, 0.6 + 1.1 * freeski.terrain.noise(i, j, 34), freeski.terrain.noise(i, j, 35) - 0.5, std.f32.min(1.0 - away / 38.0, std.f32.max(away - 2.0, 0.0) / 4.0))
+        }
+    }
+}
+
+/// A low, curved crest carved by the wind: a sharp edge with shade on its lee side.
+fn crest(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, x: f32, y: f32, long: f32, bend: f32, fade: f32) {
+    let (ux, uy) = (0.86f32, 0.51f32)
+    let (ax, ay, bx, by) = (x - ux * long, y - uy * long, x + ux * long, y + uy * long)
+    let (cx, cy) = (x - uy * bend * long * 0.35, y + ux * bend * long * 0.35)
+    let (a, b, mid) = (t.at(ax, ay), t.at(bx, by), t.at(cx, cy))
+    let (lee, wind) = (t.at(cx + uy * 0.16, cy - ux * 0.16), t.at(cx - uy * 0.24, cy + ux * 0.24))
+    let shade = ui.Color.from_rgb(0x7d97c6, 0.42 * fade)
+    let glow = ui.Color.from_rgb(0xfffdf6, 0.55 * fade)
+    for end in [a, b] {
+        m.tri(mid, end, lee, shade, shade.with_alpha(0.0), shade.with_alpha(0.0), 0.7)
+        m.tri(mid, end, wind, glow, glow.with_alpha(0.0), glow.with_alpha(0.0), 0.7)
+    }
+}
+
+/// Snow crystals that catch the sun, each fixed to its spot on the snow.
+fn glitter(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain) {
+    let eye = m.cam.eye
+    let (reach, gap) = (15.0f32, 0.62f32)
+    let (ci, cj) = (std.f32.floor(eye.x / gap).to_i64(), std.f32.floor(eye.y / gap).to_i64())
+    let span = (reach / gap).to_i64()
+    for j in cj - span..=cj + span {
+        for i in ci - span..=ci + span {
+            let chance = freeski.terrain.noise(i, j, 51)
+            if chance > 0.3 { continue }
+            let x = (i.to_f32() + freeski.terrain.noise(i, j, 52)) * gap
+            let y = (j.to_f32() + freeski.terrain.noise(i, j, 53)) * gap
+            let away = std.f32.hypot(x - eye.x, y - eye.y)
+            if away > reach || away < 1.0 { continue }
+            let low = freeski.space.v3(x, y, eye.z - 4.0)
+            if !m.cam.sees(low, 4.0) || t.rock_at(x, y) > 0.04 { continue }
+            let at = t.at(x, y)
+            let size = 0.006 + 0.03 * chance
+            let ink = ui.Color.from_rgb(0xffffff, std.f32.min((reach - away) / 7.0, 1.0) * 0.9)
+            let (side, up) = (m.cam.right.times(size), m.cam.up.times(size))
+            m.tri(at.sub(side), at.add(up), at.add(side), ink, ink, ink, 0.9)
+            m.tri(at.sub(side), at.sub(up), at.add(side), ink, ink, ink, 0.9)
+        }
+    }
+}
+
+/// A stretch of a groomed run near the camera; `head` and `tail` mark the ends of the run.
+@derive(Copy)
+struct Pass { run: u64, ax: f32, ay: f32, bx: f32, by: f32, head: bool, tail: bool }
+
+/// How fully a run's combed snow covers a point `x`, `y` from this stretch.
+fn Pass.cover(p: Pass, x: f32, y: f32) -> f32 {
+    let (dx, dy) = (p.bx - p.ax, p.by - p.ay)
+    let long = std.f32.max(std.f32.hypot(dx, dy), 0.01)
+    let along = ((x - p.ax) * dx + (y - p.ay) * dy) / long
+    let past = std.f32.max(if p.head { -along } else { 0.0 }, if p.tail { along - long } else { 0.0 })
+    let off = if past > 0.0 { std.f32.abs((x - p.ax) * dy - (y - p.ay) * dx) / long } else { freeski.terrain.segment_distance(x, y, p.ax, p.ay, p.bx, p.by) }
+    std.f32.clamp((COMB_END - off) / (COMB_END - COMB_FULL), 0.0, 1.0) * std.f32.clamp(1.0 - past / COMB_TAIL, 0.0, 1.0)
+}
+
+/// A spot on the middle line of a run and the unit vector to its right.
+@derive(Copy)
+struct Rib { x: f32, y: f32, east: f32, north: f32 }
+
+/// The middle line of a run, rounded at its corners, with a rib every other metre near the camera.
+fn ribs(points: [(f32, f32)], eye: freeski.space.V3) -> Vec<Rib> {
+    let out: Vec<Rib> = []
+    let near = COMB_REACH + COMB_END
+    for i in 1..points.len() {
+        let ((ax, ay), (bx, by)) = (points[i - 1], points[i])
+        let long = std.f32.hypot(bx - ax, by - ay)
+        if long < 0.1 || freeski.terrain.segment_distance(eye.x, eye.y, ax, ay, bx, by) > near + 20.0 { continue }
+        let (ux, uy) = ((bx - ax) / long, (by - ay) / long)
+        let from = if i == 1 { -COMB_TAIL } else { corner(long) }
+        let to = if i + 1 == points.len() { long + COMB_TAIL } else { long - corner(long) }
+        let steps = std.f32.max(std.f32.ceil((to - from) / 2.0), 1.0)
+        for s in 0..=steps.to_u64() {
+            let at = from + (to - from) * s.to_f32() / steps
+            out.push(Rib { x: ax + ux * at, y: ay + uy * at, east: uy, north: -ux })
+        }
+        if i + 1 == points.len() { continue }
+        let (cx, cy) = points[i + 1]
+        let next = std.f32.max(std.f32.hypot(cx - bx, cy - by), 0.1)
+        let (vx, vy) = ((cx - bx) / next, (cy - by) / next)
+        let (back, on) = (corner(long), corner(next))
+        let turns = std.f32.ceil((back + on) / 2.0)
+        for s in 1..turns.to_u64() {
+            let f = s.to_f32() / turns
+            let (p, q, r) = ((1.0 - f) * (1.0 - f), 2.0 * f * (1.0 - f), f * f)
+            let dir = freeski.space.v3(ux * back * (1.0 - f) + vx * on * f, uy * back * (1.0 - f) + vy * on * f, 0.0).unit()
+            out.push(Rib { x: (bx - ux * back) * p + bx * q + (bx + vx * on) * r, y: (by - uy * back) * p + by * q + (by + vy * on) * r, east: dir.y, north: -dir.x })
+        }
+    }
+    move out
+}
+
+/// How far from a bend a run starts to turn, on a stretch `long` metres long.
+fn corner(long: f32) -> f32 { std.f32.min(long * 0.5, 18.0) }
+
+/// The points of every groomed run, the park lane last.
+fn runs() -> Vec<Vec<(f32, f32)>> {
+    let out: Vec<Vec<(f32, f32)>> = []
+    for run in freeski.data.RUNS { out.push(freeski.data.RUN_POINTS[run.first..run.first + run.count].to_vec()) }
+    let (ax, ay, bx, by) = freeski.park.groomed_line()
+    out.push([(ax, ay), (bx, by)])
+    move out
+}
+
+/// Combs every run; where runs meet, the first one in the list was groomed last and lies on top.
+fn paint_combed(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain) {
+    let eye = m.cam.eye
+    let lines = runs()
+    let near: Vec<Pass> = []
+    for run in 0..lines.len() {
+        let last = lines[run].len()
+        for i in 1..last {
+            let ((ax, ay), (bx, by)) = (lines[run][i - 1], lines[run][i])
+            if freeski.terrain.segment_distance(eye.x, eye.y, ax, ay, bx, by) > COMB_REACH + COMB_END { continue }
+            near.push(Pass { run, ax, ay, bx, by, head: i == 1, tail: i + 1 == last })
+        }
+    }
+    let done = lines.len()
+    for p in near {
+        if p.run == done { continue }
+        done = p.run
+        comb(mut m, t, near, p.run, ribs(lines[p.run], eye))
+    }
+}
+
+@derive(Copy)
+struct Tooth { at: freeski.space.V3, depth: f32 }
+
+fn comb(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, near: Vec<Pass>, run: u64, spine: Vec<Rib>) {
+    let blank = Tooth { at: freeski.space.V3 {}, depth: 0.0 }
+    let wide = (COMB_LANES * 2 + 1).to_u64()
+    let last: Vec<Tooth> = Vec.filled(wide, blank)
+    let row: Vec<Tooth> = Vec.filled(wide, blank)
+    for r in 0..spine.len() {
+        let rib = spine[r]
+        for k in 0..wide {
+            let side = (k.to_i64() - COMB_LANES).to_f32() * COMB_GAP
+            row[k] = tooth(m, t, near, run, rib.x + rib.east * side, rib.y + rib.north * side, std.f32.abs(side))
+        }
+        let joined = r > 0 && std.f32.hypot(rib.x - spine[r - 1].x, rib.y - spine[r - 1].y) < 3.0
+        if joined {
+            for k in 0..wide {
+                if last[k].depth + row[k].depth <= 0.0 || last[k].at.x == 0.0 || row[k].at.x == 0.0 { continue }
+                let a = last[k].at
+                let b = row[k].at
+                let (dx, dy) = (b.x - a.x, b.y - a.y)
+                if dx * -rib.north + dy * rib.east < 0.15 { continue }
+                let seam = if k % 12 == 5 { 1.7 } else { 1.0 }
+                ridge(mut m, a, b, 0.105, std.f32.min(last[k].depth * seam, 1.0), std.f32.min(row[k].depth * seam, 1.0), 0.3)
+            }
+        }
+        std.mem.swap(mut last, mut row)
+    }
+}
+
+/// One spot on a ridge: its depth fades with distance, at the piste's edge and under other runs.
+fn tooth(m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, near: Vec<Pass>, run: u64, x: f32, y: f32, side: f32) -> Tooth {
+    let eye = m.cam.eye
+    let away = std.f32.hypot(x - eye.x, y - eye.y)
+    let blank = Tooth { at: freeski.space.V3 {}, depth: 0.0 }
+    if away > COMB_REACH + 2.0 || !m.cam.sees(freeski.space.v3(x, y, eye.z - 6.0), 9.0) { return blank }
+    let (own, over, closest) = (0.0f32, 0.0f32, 1000.0f32)
+    for p in near {
+        if p.run == run {
+            own = std.f32.max(own, p.cover(x, y))
+            closest = std.f32.min(closest, freeski.terrain.segment_distance(x, y, p.ax, p.ay, p.bx, p.by))
+        } else if p.run < run { over = std.f32.max(over, p.cover(x, y)) }
+    }
+    let folded = std.f32.clamp(1.6 - (side - closest) * 0.8, 0.0, 1.0)
+    let worn = 0.62 + 0.55 * drift(x, y, 5.0, 36)
+    let fade = std.f32.clamp((COMB_REACH - away) / 24.0, 0.0, 1.0)
+    Tooth { at: t.at(x, y), depth: 0.4 * own * (1.0 - over) * folded * worn * fade }
+}

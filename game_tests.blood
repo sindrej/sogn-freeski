@@ -1,0 +1,61 @@
+namespace freeski
+
+test "the mountain matches the lift heights" {
+    let t = freeski.terrain.load()
+    let (bx, by) = freeski.data.LIFT_POINTS[0]
+    let (tx, ty) = freeski.data.LIFT_POINTS[3]
+    assert std.f32.abs(t.height(bx, by) - 321.0) < 4.0
+    assert t.height(tx, ty) > 975.0
+}
+
+test "every drop starts clear of trees on a piste" {
+    let t = freeski.terrain.load()
+    for i in 0..DROPS.len() {
+        let (x, y, _) = drop_point(i)
+        assert t.groom_at(x, y) > 0.6
+    }
+}
+
+test "a skier left alone glides downhill" {
+    let g = Game.new()
+    g.start(0)
+    let top = g.ride.pos.z
+    for _ in 0..600u64 { g.advance(0.0166667) }
+    dbg((g.ride.pos, g.ride.speed(), g.ride.crash_left))
+    assert g.ride.pos.z < top - 5.0
+}
+
+test "a jump leaves the ground and lands" {
+    let g = Game.new()
+    g.start(0)
+    for _ in 0..60u64 { g.advance(0.0166667) }
+    g.controls.jump = true
+    g.advance(0.0166667)
+    assert g.ride.airborne
+    for _ in 0..240u64 { g.advance(0.0166667) }
+    assert g.ride.score > 0
+}
+
+test "a frame has a drawable number of triangles" {
+    let g = Game.new()
+    g.start(0)
+    let from = std.perf.now_ns()
+    let n = frame(g, 1200.0, 750.0).len()
+    dbg((n, (std.perf.now_ns() - from) / 1000))
+    assert n > 1000 && n < 40000
+}
+
+test "grab keys work with caps lock on" {
+    let letters: [u32; 8] = ['a', 'A', 's', 'S', 'd', 'D', 'f', 'F']
+    for ch in letters { assert pedal(.Char { ch }) is .Some(.Grab(_)) }
+}
+
+test "the menu fits a small window" {
+    let g = Game.new()
+    let scene = ui.Scene.open<Msg>(64, 900.0, 600.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(g, mut shell, ui.OutlineText {}, draw)
+    let assert .Some(card) = scene.rect_of(ui.key("root").child("menu").child("card"))
+    assert card.y >= 0.0 && card.y + card.h <= 600.0
+}
