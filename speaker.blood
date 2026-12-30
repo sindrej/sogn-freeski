@@ -1,0 +1,55 @@
+/// The way out for sound. Nothing here waits for a device, and without one the game runs silently.
+namespace freeski.speaker
+
+/// Frames kept ahead of the device: 64 ms, enough to ride out a slow picture.
+pub const LEAD: u64 = 3072
+
+pub service Speaker {
+    /// Starts looking for a device to play on.
+    fn open() -> ();
+    /// Lets the last sound play out and lets go of the device.
+    fn close() -> ();
+    /// Whether a device plays what is written.
+    fn playing() -> bool;
+    /// Frames written and not yet played.
+    fn queued() -> u64;
+    /// Adds sound: left and right samples in turn, 48,000 of each a second.
+    fn write(samples: [f32]) -> ();
+    /// Whether the game is the program the player is using.
+    fn in_front() -> bool;
+}
+
+/// The native output in `native/`.
+extern service Native {
+    fn open() = "freeski_speaker_open"
+    fn close() = "freeski_speaker_close"
+    fn playing() -> bool = "freeski_speaker_playing"
+    fn queued() -> u64 = "freeski_speaker_queued"
+    fn write(samples: [f32]) = "freeski_speaker_write"
+    fn in_front() -> bool = "freeski_speaker_in_front"
+    /// Frames the device has taken.
+    fn pulled() -> u64 = "freeski_speaker_pulled"
+    /// Times the device ran out of sound in the middle of it.
+    fn underruns() -> u64 = "freeski_speaker_underruns"
+    /// Takes sound out as a device would; for tests without one.
+    fn pull(mut samples: [f32]) = "freeski_speaker_pull"
+}
+
+pub layer Speaker.Live: Speaker needs { Native } {
+    fn open() -> () { Native.open() }
+    fn close() -> () { Native.close() }
+    fn playing() -> bool { Native.playing() }
+    fn queued() -> u64 { Native.queued() }
+    fn write(samples: [f32]) -> () { Native.write(samples) }
+    fn in_front() -> bool { Native.in_front() }
+}
+
+/// A machine without a sound device.
+pub layer Speaker.Missing: Speaker {
+    fn open() -> () {}
+    fn close() -> () {}
+    fn playing() -> bool { false }
+    fn queued() -> u64 { 0 }
+    fn write(_samples: [f32]) -> () {}
+    fn in_front() -> bool { true }
+}

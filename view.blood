@@ -65,6 +65,8 @@ pub fn draw(g: Game, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'R' }, ui.Mods {}, .Restart)
         v.key(.Char { ch: 'm' }, ui.Mods {}, .ToggleMap)
         v.key(.Char { ch: 'M' }, ui.Mods {}, .ToggleMap)
+        v.key(.Char { ch: 'n' }, ui.Mods {}, .ToggleSound)
+        v.key(.Char { ch: 'N' }, ui.Mods {}, .ToggleSound)
         if g.screen is .Map { atlas(g, mut v, w, h) } else { slope(g, mut v, w, h) }
     }
     v.on_input { move e => if g.screen is .Map { point(e) } else { react(e) } }
@@ -180,7 +182,7 @@ fn menu(g: Game, mut v: ui.View<Msg>) {
             v.button_box("wardrobe", "Garderobe", .Fill, .Hug, dress, .OpenWardrobe)
             v.text("keys1", "← → sving / spinn   ↑ hukesitt   ↓ brems   Mellomrom hopp   A S D F grabs", body)
             v.text("keys2", "Flipp: hald ↓ (bakflip) eller ↑ (frontflip) når du hoppar, eller trykk i lufta", body)
-            v.text("keys3", "M stort kart   R på nytt   Esc meny / avslutt", body)
+            v.text("keys3", "M stort kart   R på nytt   N lyd av/på (no ${if g.sound { "på" } else { "av" }})   Esc meny / avslutt", body)
             v.text("credit", "Kart: © Kartverket (CC BY 4.0), © OpenStreetMap-bidragsytarar (ODbL)", body)
         }
     }

@@ -1,4 +1,4 @@
-/// Keeps the outfit between sessions as `key value` lines in the user's application folder.
+/// Keeps the outfit, as `key value` lines, and the sound setting between sessions in the user's application folder.
 namespace freeski.save
 
 const PART_KEYS: [str; 8] = ["jacket", "accent", "pants", "headwear", "goggles", "gloves", "boots", "skin"]
@@ -45,17 +45,27 @@ fn folder() -> Option<str> needs { std.sys.Env } {
     .Some("$base/Sogn Freeski")
 }
 
-/// The saved outfit, or the default when none can be read.
-pub fn load() -> freeski.look.Outfit needs { std.sys.Env, std.sys.Fs } {
-    let .Some(dir) = folder() else { return freeski.look.Outfit {} }
-    decode(std.sys.Fs.read_text("$dir/outfit.txt") ?? "")
+/// The text of a saved file, or nothing when it cannot be read.
+fn read(file: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = folder() else { return "" }
+    std.sys.Fs.read_text("$dir/$file") ?? ""
 }
 
-/// Writes the outfit and reports whether it was stored; the game goes on either way.
-pub fn store(o: freeski.look.Outfit) -> bool needs { std.sys.Env, std.sys.Fs } {
+fn write(file: str, text: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     let .Some(dir) = folder() else { return false }
     let made = try std.sys.Fs.make_dir_all(dir)
     if made.is_err() { return false }
-    let text = encode(o)
-    (try std.sys.Fs.write_atomic("$dir/outfit.txt", std.bytes.of_str(text))).is_ok()
+    (try std.sys.Fs.write_atomic("$dir/$file", std.bytes.of_str(text))).is_ok()
 }
+
+/// The saved outfit, or the default when none can be read.
+pub fn load() -> freeski.look.Outfit needs { std.sys.Env, std.sys.Fs } { decode(read("outfit.txt")) }
+
+/// Writes the outfit and reports whether it was stored; the game goes on either way.
+pub fn store(o: freeski.look.Outfit) -> bool needs { std.sys.Env, std.sys.Fs } { write("outfit.txt", encode(o)) }
+
+/// Whether the player wants sound; yes unless it was turned off.
+pub fn load_sound() -> bool needs { std.sys.Env, std.sys.Fs } { read("sound.txt").trim() != "off" }
+
+/// Writes the sound setting and reports whether it was stored.
+pub fn store_sound(on: bool) -> bool needs { std.sys.Env, std.sys.Fs } { write("sound.txt", if on { "on\n" } else { "off\n" }) }

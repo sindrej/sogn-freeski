@@ -27,3 +27,15 @@ test "without a home folder nothing is stored" {
         assert load() == freeski.look.Outfit {}
     }
 }
+
+test "the sound setting is on until it is turned off, and is remembered" {
+    let vars = std.sys.EnvMap.from([("HOME", "/home/kari"), ("APPDATA", "C:/Users/kari/AppData/Roaming")])?
+    provide { std.sys.Env.Fixed(move vars), std.sys.MemFs } {
+        assert load_sound()
+        for on in [false, true] {
+            assert store_sound(on)
+            assert load_sound() == on
+        }
+        assert load() == freeski.look.Outfit {}
+    }
+}

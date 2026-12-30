@@ -1,0 +1,106 @@
+namespace freeski.sound
+
+/// A device that always wants more.
+layer Thirsty: freeski.speaker.Speaker {
+    fn open() -> () {}
+    fn close() -> () {}
+    fn playing() -> bool { true }
+    fn queued() -> u64 { 0 }
+    fn write(samples: [f32]) -> () { for x in samples { assert std.f32.abs(x) <= freeski.synth.CEILING } }
+    fn in_front() -> bool { true }
+}
+
+/// The same device while the player uses another program.
+layer Behind: freeski.speaker.Speaker {
+    fn open() -> () {}
+    fn close() -> () {}
+    fn playing() -> bool { true }
+    fn queued() -> u64 { 0 }
+    fn write(_samples: [f32]) -> () {}
+    fn in_front() -> bool { false }
+}
+
+fn ride(mut g: freeski.Game, mut p: Player, pictures: u64) needs { freeski.speaker.Speaker } {
+    for _ in 0..pictures {
+        g.advance(0.016)
+        p.follow(g)
+    }
+}
+
+test "the game runs without a sound device" {
+    provide { freeski.speaker.Speaker.Missing } {
+        let g = freeski.Game.new()
+        let p = Player {}
+        g.start(0)
+        ride(mut g, mut p, 200)
+        assert g.ride.time > 3.0 && p.samples.is_empty()
+        p.finish()
+    }
+}
+
+test "a ride sounds, and falls silent in the menu, on the map, when turned off and at the end" {
+    provide { Thirsty } {
+        let g = freeski.Game.new()
+        let p = Player {}
+        p.follow(g)
+        assert p.samples.is_empty() && !p.opened
+        for stop in 0..4u64 {
+            g.sound = true
+            g.start(0)
+            ride(mut g, mut p, 30)
+            assert !p.synth.silent() && p.samples.len() == freeski.speaker.LEAD * 2
+            match stop { 0 => g.screen = .Menu, 1 => g.screen = .Map, 2 => g.sound = false, _ => g.finished = true }
+            p.follow(g)
+            assert p.synth.silent() && p.samples[p.samples.len() - 1] == 0.0
+            p.samples.clear()
+            p.follow(g)
+            assert p.samples.is_empty()
+        }
+    }
+}
+
+test "the sound stops while another program is in front" {
+    let g = freeski.Game.new()
+    let p = Player {}
+    g.start(0)
+    provide { Thirsty } { ride(mut g, mut p, 30) }
+    provide { Behind } { ride(mut g, mut p, 1) }
+    assert p.synth.silent()
+}
+
+test "a jump pops, falls quiet and thumps" {
+    provide { Thirsty } {
+        let g = freeski.Game.new()
+        let p = Player {}
+        g.start(0)
+        ride(mut g, mut p, 60)
+        assert p.synth.pop.push == 0.0
+        g.controls.jump = true
+        ride(mut g, mut p, 1)
+        assert g.ride.airborne && p.synth.pop.level > 0.1
+        g.controls.jump = false
+        let pictures: u64 = 0
+        while g.ride.airborne && pictures < 200 {
+            assert p.synth.thump.level == 0.0
+            ride(mut g, mut p, 1)
+            pictures += 1
+        }
+        assert !g.ride.airborne && p.synth.thump.level > 0.05
+    }
+}
+
+test "N turns the sound off and on, also with caps lock" {
+    let g = freeski.Game.new()
+    let scene = ui.Scene.open<freeski.Msg>(64, 900.0, 600.0)
+    let shell = ui.FakeShell {}
+    for screen in [freeski.Screen.Menu, .Ride] {
+        g.screen = screen
+        let _ = scene.step_with(g, mut shell, ui.OutlineText {}, freeski.draw)
+        let letters: [u32; 2] = ['n', 'N']
+        for ch in letters {
+            let before = g.sound
+            scene.input_with(mut g, ui.Input.Key { key: .Char { ch } }, freeski.draw, freeski.on)
+            assert g.sound != before
+        }
+    }
+}
