@@ -272,7 +272,7 @@ test "the camera is the same at every frame rate" {
         for i in 0..1200 / steps {
             g.controls.right = i * steps % 400 < 60
             g.controls.jump = i * steps % 400 >= 200 && i * steps % 400 < 240
-            g.owed = freeski.ride.DT * 0.5
+            g.owed = 0.0
             g.advance(freeski.ride.DT * steps.to_f32())
         }
         seen.push(g.camera(1200.0, 750.0))

@@ -59,3 +59,16 @@ test "the menu fits a small window" {
     let assert .Some(card) = scene.rect_of(ui.key("root").child("menu").child("card"))
     assert card.y >= 0.0 && card.y + card.h <= 600.0
 }
+
+test "uneven frame times on a steady screen give even steps and keep real time" {
+    let g = Game.new()
+    g.start(3)
+    let from = g.ride.time
+    let was = from
+    for i in 0..600u64 {
+        g.advance(0.0166667 + if i % 2 == 0 { 0.0015 } else { -0.0015 })
+        assert std.f32.abs(g.ride.time - was - 2.0 * freeski.ride.DT) < 0.001
+        was = g.ride.time
+    }
+    assert std.f32.abs(g.ride.time - from - 10.0) < 0.02
+}

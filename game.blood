@@ -279,7 +279,8 @@ pub fn Game.camera(g: Game, w: f32, h: f32) -> freeski.mesh.Camera {
 pub fn Game.advance(mut g: Game, seconds: f32) {
     let gear = freeski.look.SKIS[g.outfit.skis].gear
     g.owed += std.f32.clamp(seconds, 0.0, MAX_FRAME)
-    while g.owed >= freeski.ride.DT {
+    // Rounded to the nearest step, so that uneven frame times on a steady screen give the same number of steps.
+    while g.owed >= freeski.ride.DT * 0.5 {
         g.ride.step(g.mountain, g.controls, gear)
         g.owed -= freeski.ride.DT
         g.follow(freeski.ride.DT)
