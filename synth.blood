@@ -1,0 +1,299 @@
+/// The sounds of a ride, made from noise: wind, snow under the skis, and impacts.
+namespace freeski.synth
+
+pub const RATE: f32 = 48000.0
+/// Frames between updates of the filters and of where the levels are heading.
+pub const BLOCK: u64 = 64
+/// The loudest sample there can be.
+pub const CEILING: f32 = 0.6
+const VOLUME: f32 = 0.8
+/// Speed, in metres a second, at which the wind roars.
+const ROAR: f32 = 25.0
+const FASTEST: f32 = 40.0
+/// Speed whose wind is always there: a light breeze over the mountain.
+const BREEZE: f32 = 3.0
+/// Seconds it takes to fade everything in or out.
+const FADE: f32 = 0.12
+/// Blocks that hold a whole fade.
+pub const FADE_BLOCKS: u64 = 92
+
+/// Shares of the way to a new level per block: over some 60, 15 and 300 milliseconds.
+const SMOOTH: f32 = 0.022
+const QUICK: f32 = 0.085
+const SLOW: f32 = 0.0045
+
+/// What there is to hear, from 0 to 1 where nothing else is said.
+@derive(Copy, Eq, Show)
+pub struct Cue {
+    /// Metres a second.
+    pub speed: f32 = 0.0
+    /// How loose the snow is, and how much of it is bare rock.
+    pub loose: f32 = 0.0
+    pub rock: f32 = 0.0
+    /// How far the skis are thrown across the travel, and how hard they lie on edge, negative to the left.
+    pub skid: f32 = 0.0
+    pub lean: f32 = 0.0
+    pub tuck: bool = false
+    pub airborne: bool = false
+    pub grinding: bool = false
+    pub tumbling: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Hit {
+    /// Skis leaving the snow.
+    Pop
+    /// Skis or body meeting the snow.
+    Thump
+    /// Skis meeting a rail.
+    Clang
+}
+
+/// A level that moves in a straight line through each block.
+@derive(Copy)
+struct Level { now: f32 = 0.0, step: f32 = 0.0 }
+
+fn Level.aim(mut l: Level, goal: f32, share: f32) {
+    if std.f32.abs(goal - l.now) < 0.00001 { l.now = goal }
+    l.step = (goal - l.now) * share / BLOCK.to_f32()
+}
+
+@inline
+fn Level.next(mut l: Level) -> f32 {
+    l.now += l.step
+    l.now
+}
+
+/// A value that drifts between -1 and 1.
+@derive(Copy)
+struct Drift { now: f32 = 0.0, goal: f32 = 0.0, left: u64 = 0 }
+
+/// Moves on one block, picking a new goal after `hold` blocks at most.
+fn Drift.move_on(mut d: Drift, mut seed: u64, hold: u64, share: f32) {
+    if d.left == 0 {
+        d.goal = audio.rng_bipolar(mut seed)
+        d.left = hold / 2 + (audio.rng_u01(mut seed) * hold.to_f32() * 0.5).to_u64()
+    } else { d.left -= 1 }
+    d.now += (d.goal - d.now) * share
+}
+
+/// A short knock: a falling tone and a burst of noise.
+@derive(Copy)
+struct Knock {
+    /// Where the level is heading, fading out, and the level that follows it without a click.
+    push: f32 = 0.0
+    level: f32 = 0.0
+    phase: f32 = 0.0
+    pitch: f32 = 60.0
+    burst: audio.CytomicSvf
+}
+
+@derive(Copy)
+struct Timbre { fade: f32, low: f32, high: f32, tone: f32, noise: f32 }
+
+const THUMP: Timbre = Timbre { fade: 0.99979, low: 46.0, high: 105.0, tone: 0.55, noise: 2.6 }
+const POP: Timbre = Timbre { fade: 0.9994, low: 95.0, high: 240.0, tone: 0.4, noise: 2.0 }
+
+fn Knock.strike(mut k: Knock, t: Timbre, force: f32) {
+    k.push = std.f32.max(k.push, force)
+    k.pitch += (t.high - k.pitch) * force
+}
+
+@inline
+fn Knock.next(mut k: Knock, t: Timbre, noise: f32) -> f32 {
+    k.push *= t.fade
+    k.level += (k.push - k.level) * 0.012
+    k.pitch += (t.low - k.pitch) * 0.0007
+    k.phase = audio.wrap01(k.phase + k.pitch / RATE)
+    (audio.fast_sin01(k.phase) * t.tone + k.burst.step(.LowPass, noise) * t.noise) * k.level
+}
+
+const RAIL_TONES: [f32; 3] = [1130.0, 2390.0, 4170.0]
+
+pub struct Synth {
+    seed: u64
+    /// Whether the sound is on its way in or out, and how far in it is.
+    open: bool = false
+    master: f32 = 0.0
+
+    roar: [audio.CytomicSvf; 2]
+    rush: [audio.CytomicSvf; 2]
+    /// The rush with its hiss taken off, and how much is let through.
+    veil: [f32; 2] = [0.0; 2]
+    clear: f32 = 0.2
+    wind: [Level; 2] = [Level {}; 2]
+    gust: [Drift; 3] = [Drift {}; 3]
+    buffet: Drift = Drift {}
+    bright: f32 = 0.0
+
+    hiss_tone: audio.CytomicSvf
+    loose_tone: audio.CytomicSvf
+    scrape_tone: audio.CytomicSvf
+    rock_tone: audio.CytomicSvf
+    rail_tones: [audio.CytomicSvf; 3]
+    hiss: Level = Level {}
+    loose: Level = Level {}
+    scrape: Level = Level {}
+    rock: Level = Level {}
+    rail: Level = Level {}
+    side: Level = Level {}
+    spray: f32 = 0.0
+    clang: f32 = 0.0
+    /// Noise without its sharpest edge, for the soft hiss of groomed snow.
+    soft: f32 = 0.0
+    /// Snow grains, edge chatter and stones: values held for a moment, and smoothed.
+    grain_phase: f32 = 0.0
+    grain_goal: f32 = 0.0
+    grain: f32 = 0.0
+    chatter_phase: f32 = 0.0
+    chatter_goal: f32 = 0.0
+    chatter: f32 = 0.0
+    stone_push: f32 = 0.0
+    stone: f32 = 0.0
+
+    thump: Knock
+    pop: Knock
+    roll: u64 = 0
+}
+
+pub fn Synth.new(seed: u64) -> Synth {
+    let soft = audio.CytomicSvf.new(300.0, 0.6)
+    let wide = audio.CytomicSvf.new(600.0, 0.6)
+    Synth {
+        seed
+        roar: [soft, soft]
+        rush: [wide, wide]
+        hiss_tone: audio.CytomicSvf.new(3400.0, 0.55)
+        loose_tone: audio.CytomicSvf.new(420.0, 0.6)
+        scrape_tone: audio.CytomicSvf.new(1500.0, 1.1)
+        rock_tone: audio.CytomicSvf.new(1900.0, 2.2)
+        rail_tones: [audio.CytomicSvf.new(RAIL_TONES[0], 28.0), audio.CytomicSvf.new(RAIL_TONES[1], 34.0), audio.CytomicSvf.new(RAIL_TONES[2], 40.0)]
+        thump: Knock { burst: audio.CytomicSvf.new(330.0, 0.7) }
+        pop: Knock { burst: audio.CytomicSvf.new(1500.0, 0.7) }
+    }
+}
+
+/// `x` kept between `lo` and `hi`, and `lo` when it is no number.
+fn within(x: f32, lo: f32, hi: f32) -> f32 { if std.f32.is_nan(x) { lo } else { std.f32.clamp(x, lo, hi) } }
+
+/// Opens or closes the sound; it fades either way.
+pub fn Synth.set_open(mut s: Synth, open: bool) { s.open = open }
+
+/// Whether nothing can be heard and nothing is on its way in.
+pub fn Synth.silent(s: Synth) -> bool { !s.open && s.master <= 0.0 }
+
+/// Lets one impact sound, with a force from 0 to 1.
+pub fn Synth.hit(mut s: Synth, hit: Hit, force: f32) {
+    let f = within(force, 0.0, 1.0)
+    match hit {
+        .Pop => s.pop.strike(POP, f)
+        .Thump => {
+            s.thump.strike(THUMP, f)
+            s.spray = std.f32.max(s.spray, f)
+        }
+        .Clang => s.clang = std.f32.max(s.clang, f)
+    }
+}
+
+/// Heads for the levels and tones of `cue`.
+fn Synth.aim(mut s: Synth, cue: Cue) {
+    let speed = within(cue.speed, 0.0, FASTEST)
+    let loose = within(cue.loose, 0.0, 1.0)
+    let rock = within(cue.rock, 0.0, 1.0)
+    let skid = within(cue.skid, 0.0, 1.0)
+    let lean = if std.f32.is_nan(cue.lean) { 0.0 } else { std.f32.clamp(cue.lean, -1.0, 1.0) }
+    let pace = speed / ROAR
+
+    let openness: f32 = if cue.airborne { 1.25 } else if cue.tuck { 0.85 } else { 1.0 }
+    s.bright += (std.f32.hypot(pace, BREEZE / ROAR) * openness - s.bright) * SMOOTH
+    let blow = std.f32.pow(s.bright, 1.6)
+    for i in 0..3u64 { s.gust[i].move_on(mut s.seed, 500, SLOW) }
+    s.clear = std.f32.min(0.1 + 0.32 * s.bright, 0.6)
+    s.buffet.move_on(mut s.seed, 70, 0.03)
+    for ear in 0..2u64 {
+        let swell = 1.0 + 0.45 * s.gust[2].now + 0.35 * s.gust[ear].now + 0.3 * std.f32.min(pace, 1.0) * s.buffet.now
+        s.wind[ear].aim(blow * std.f32.max(swell, 0.25), SMOOTH)
+        let shift = 1.0 + 0.2 * s.gust[ear].now
+        s.roar[ear].set_params((130.0 + 330.0 * s.bright) * shift, 0.6)
+        s.rush[ear].set_params((300.0 + 1500.0 * s.bright) * shift, 0.6)
+    }
+
+    let glide: f32 = if cue.airborne || cue.grinding || cue.tumbling { 0.0 } else { std.f32.min(speed / 18.0, 1.4) }
+    let edge = std.f32.max(skid, 0.28 * std.f32.abs(lean))
+    let snow = 1.0 - rock
+    s.hiss.aim(glide * (1.0 - 0.85 * loose) * snow, QUICK)
+    s.loose.aim(glide * loose * snow + if cue.tumbling { 0.6 * std.f32.min(pace * 2.0, 1.0) } else { 0.0 }, QUICK)
+    s.scrape.aim(glide * edge * (1.0 - 0.6 * loose) * snow, QUICK)
+    s.rock.aim(glide * rock, QUICK)
+    s.rail.aim(if cue.grinding && !cue.airborne { std.f32.min(0.35 + speed / 25.0, 1.0) } else { 0.0 }, QUICK)
+    s.side.aim(0.3 * lean, SMOOTH)
+    s.hiss_tone.set_params(2600.0 + 90.0 * speed, 0.55)
+    s.loose_tone.set_params(260.0 + 14.0 * speed, 0.6)
+    s.scrape_tone.set_params(1700.0 - 800.0 * loose + 12.0 * speed, 1.1)
+
+    if cue.tumbling && s.roll == 0 {
+        s.hit(.Thump, (0.25 + 0.55 * audio.rng_u01(mut s.seed)) * std.f32.min(0.3 + pace, 1.0))
+        s.roll = 90 + (audio.rng_u01(mut s.seed) * 110.0).to_u64()
+    }
+    if s.roll > 0 { s.roll -= 1 }
+}
+
+/// Snow, rock and rail under the skis for one frame.
+@inline
+fn Synth.skis(mut s: Synth, noise: f32, speed: f32) -> f32 {
+    s.grain_phase += (30.0 + 14.0 * speed) / RATE
+    if s.grain_phase >= 1.0 {
+        s.grain_phase -= 1.0
+        let u = audio.rng_u01(mut s.seed)
+        s.grain_goal = u * u
+        if u > 0.55 { s.stone_push = audio.rng_u01(mut s.seed) }
+    }
+    s.grain += (s.grain_goal - s.grain) * 0.03
+    s.chatter_phase += (24.0 + speed) / RATE
+    if s.chatter_phase >= 1.0 {
+        s.chatter_phase -= 1.0
+        s.chatter_goal = audio.rng_u01(mut s.seed)
+    }
+    s.chatter += (s.chatter_goal - s.chatter) * 0.008
+    s.stone_push *= 0.9975
+    s.stone += (s.stone_push - s.stone) * 0.04
+    s.spray *= 0.99988
+    s.soft += (noise - s.soft) * 0.35
+    let texture = 0.6 + 1.2 * s.grain
+    let out = s.hiss_tone.step(.BandPass, s.soft) * (s.hiss.next() * texture * 0.19 + s.spray * 0.14)
+    out += s.loose_tone.step(.LowPass, noise) * (s.loose.next() * (0.75 + 0.5 * s.chatter) * 0.85 + s.spray * 0.5)
+    out += s.scrape_tone.step(.BandPass, noise) * s.scrape.next() * (0.45 + 1.1 * s.chatter) * 0.5
+    out += s.rock_tone.step(.BandPass, noise) * s.rock.next() * s.stone * 0.9
+    let slide = s.rail.next()
+    s.clang *= 0.99985
+    let ring = (slide * (0.6 + 0.6 * s.chatter) + s.clang * 1.4) * noise
+    if slide > 0.0 || s.clang > 0.0001 {
+        out += s.rail_tones[0].step(.BandPass, ring) * 0.10 + s.rail_tones[1].step(.BandPass, ring) * 0.055 + s.rail_tones[2].step(.BandPass, ring) * 0.025
+        out += ring * 0.012
+    }
+    out
+}
+
+/// Adds `blocks` blocks of left and right samples to `out`.
+pub fn Synth.render(mut s: Synth, cue: Cue, blocks: u64, mut out: Vec<f32>) {
+    let speed = within(cue.speed, 0.0, FASTEST)
+    let fade = (if s.open { 1.0 } else { -1.0 }) / (FADE * RATE)
+    for _ in 0..blocks {
+        s.aim(cue)
+        for _ in 0..BLOCK {
+            let shared = audio.rng_bipolar(mut s.seed)
+            let under = audio.rng_bipolar(mut s.seed)
+            let skis = s.skis(under, speed)
+            let hits = s.thump.next(THUMP, under) + s.pop.next(POP, under)
+            let lean = s.side.next()
+            s.master = std.f32.clamp(s.master + fade, 0.0, 1.0)
+            for ear in 0..2u64 {
+                let air = 0.6 * shared + 0.8 * audio.rng_bipolar(mut s.seed)
+                s.veil[ear] += (s.rush[ear].step(.BandPass, air) - s.veil[ear]) * s.clear
+                let wind = (s.roar[ear].step(.LowPass, air) * 1.7 + s.veil[ear] * 1.5) * s.wind[ear].next()
+                let place = if ear == 0 { 1.0 - lean } else { 1.0 + lean }
+                out.push(CEILING * audio.tanh7((wind + skis * place + hits) * VOLUME * s.master / CEILING))
+            }
+        }
+    }
+}

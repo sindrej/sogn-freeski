@@ -23,6 +23,7 @@ Spelet treng 64-bits Windows 10 eller 11.
 | ↑ + mellomrom på hoppkanten, eller ↑ i lufta | Frontflip |
 | A S D F | Grabs |
 | M | Stort kart |
+| N | Lyd av/på |
 | R | På nytt |
 | Esc | Meny / avslutt |
 

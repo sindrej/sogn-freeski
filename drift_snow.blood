@@ -1,0 +1,175 @@
+/// Loose snow in the air: crystals that rush past the camera and low wisps blown along the ground.
+///
+/// Everything hangs in grids that drift with the wind and are the same for every camera, so it streams
+/// past by itself when the skier turns, jumps or brakes.
+namespace freeski.drift_snow
+
+/// The wind that carries the crystals, and the stronger gusts along the ground, in metres a second.
+const WIND: freeski.space.V3 = freeski.space.V3 { x: 1.3, y: 0.8, z: -0.25 }
+const GUST: freeski.space.V3 = freeski.space.V3 { x: 3.4, y: 2.1, z: 0.0 }
+/// Speeds at which the first crystals show and at which they are clear, in metres a second.
+const FAINT: f32 = 6.5
+const CLEAR: f32 = 12.5
+/// Speed at which the air is as full of streaks as it gets.
+const FULL: f32 = 23.0
+/// Metres between crystals, and how far away the last ones are seen.
+const GAP: f32 = 0.95
+const REACH: f32 = 9.5
+/// Seconds of movement in each streak.
+const SHUTTER: f32 = 0.022
+/// Metres between wisps along the ground, how far away they are seen and the pieces in each.
+const WISP_GAP: f32 = 3.4
+const WISP_REACH: f32 = 26.0
+const WISP_PARTS: u64 = 4
+
+/// One crystal: its place, how clearly it shows and its size.
+@derive(Copy)
+struct Flake { at: freeski.space.V3, show: f32, size: f32 }
+
+pub fn paint(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, r: freeski.ride.Ride) {
+    let trace = r.vel.sub(WIND).times(SHUTTER)
+    let body = r.pos.add(freeski.space.v3(0.0, 0.0, 0.9))
+    for f in flakes(m.cam, t, r.speed(), r.time) {
+        let left = f.show * open(m.cam, f.at, body)
+        if left > 0.02 { streak(mut m, f, trace, left) }
+    }
+    wisps(mut m, t, r.speed(), r.time)
+}
+
+/// The crystals in view when the skier moves at `speed`.
+fn flakes(cam: freeski.mesh.Camera, t: freeski.terrain.Terrain, speed: f32, time: f32) -> Vec<Flake> {
+    let out: Vec<Flake> = []
+    let clear = std.f32.smoothstep(FAINT, CLEAR, speed)
+    if clear <= 0.0 { return out }
+    let filled = 0.3 + 0.7 * std.f32.smoothstep(CLEAR * 0.8, FULL, speed)
+    // The grid itself moves with the wind; `from` is the camera's place in it.
+    let blown = WIND.times(time)
+    let from = cam.eye.sub(blown)
+    let (wide, tall) = (cam.w * 0.5 / cam.focal, cam.h * 0.5 / cam.focal)
+    let (low, high) = bounds(cam, wide, tall)
+    let (i0, j0, k0) = (cell(from.x + low.x), cell(from.y + low.y), cell(from.z + low.z))
+    let (i1, j1, k1) = (cell(from.x + high.x), cell(from.y + high.y), cell(from.z + high.z))
+    for k in k0..=k1 {
+        for j in j0..=j1 {
+            for i in i0..=i1 {
+                let rank = freeski.terrain.noise(i, j * 512 + k, 180)
+                if rank >= filled { continue }
+                let q = freeski.space.v3(i.to_f32() + freeski.terrain.noise(i, j * 512 + k, 181), j.to_f32() + freeski.terrain.noise(i, j * 512 + k, 182), k.to_f32() + freeski.terrain.noise(i, j * 512 + k, 183)).times(GAP)
+                let at = q.add(blown)
+                let v = cam.view(at)
+                if v.z < 0.6 || v.z > REACH || std.f32.abs(v.x) > v.z * wide + 0.3 || std.f32.abs(v.y) > v.z * tall + 0.3 { continue }
+                let near = std.f32.smoothstep(0.6, 2.0, v.z) * std.f32.clamp((REACH - v.z) / 3.5, 0.0, 1.0)
+                let up = at.z - t.ground(at.x, at.y)
+                // Most of the loose snow is close to the ground it came from.
+                let hung = std.f32.smoothstep(0.0, 0.25, up) * (1.0 - 0.7 * std.f32.smoothstep(0.5, 3.5, up))
+                let show = clear * near * hung * std.f32.min((filled - rank) * 8.0, 1.0)
+                if show > 0.02 { out.push(Flake { at, show, size: 0.0035 + 0.005 * freeski.terrain.noise(i, j * 512 + k, 184) }) }
+            }
+        }
+    }
+    move out
+}
+
+fn cell(v: f32) -> i64 { std.f32.floor(v / GAP).to_i64() }
+
+/// The corners, relative to the camera, of the smallest box around what it sees within reach.
+fn bounds(cam: freeski.mesh.Camera, wide: f32, tall: f32) -> (freeski.space.V3, freeski.space.V3) {
+    let (low, high) = (freeski.space.V3 {}, freeski.space.V3 {})
+    for x in [-wide, wide] {
+        for y in [-tall, tall] {
+            let p = cam.ahead.add(cam.right.times(x)).add(cam.up.times(y)).times(REACH)
+            low = freeski.space.v3(std.f32.min(low.x, p.x), std.f32.min(low.y, p.y), std.f32.min(low.z, p.z))
+            high = freeski.space.v3(std.f32.max(high.x, p.x), std.f32.max(high.y, p.y), std.f32.max(high.z, p.z))
+        }
+    }
+    (low, high)
+}
+
+/// How little a point hides: nothing is drawn in the middle of the view or in front of the skier.
+fn open(cam: freeski.mesh.Camera, at: freeski.space.V3, body: freeski.space.V3) -> f32 {
+    let (v, b) = (cam.view(at), cam.view(body))
+    let (x, y) = (v.x / v.z, v.y / v.z)
+    let clear = 0.15 + 0.85 * std.f32.smoothstep(0.08, 0.34, std.f32.hypot(x, y))
+    if b.z < 0.5 || v.z > b.z + 0.4 { return clear }
+    let aside = std.f32.hypot((x - b.x / b.z) * 1.5, y - b.y / b.z) * b.z
+    clear * std.f32.smoothstep(0.7, 1.5, aside)
+}
+
+/// A crystal drawn out along its movement past the camera, never thinner than a pixel.
+fn streak(mut m: freeski.mesh.Mesh, f: Flake, trace: freeski.space.V3, show: f32) {
+    let to = f.at.sub(m.cam.eye)
+    let away = to.length()
+    let sight = to.times(1.0 / away)
+    let (wide, solid) = freeski.scene.fine(m.cam, away, f.size)
+    let moved = trace.sub(sight.times(trace.dot(sight)))
+    let along = if moved.length() > 0.0005 { moved.unit() } else { m.cam.up }
+    let half = trace.times(0.5).add(along.times(wide))
+    let side = along.cross(sight).times(wide)
+    // White stands out against the sky; against snow every other crystal shows its shaded side.
+    let ground = std.f32.smoothstep(0.02, 0.2, -sight.z)
+    let dark = if f.size > 0.0063 { ground } else { 0.0 }
+    let ink = freeski.mesh.tint(ui.Color.from_rgb(0xffffff, 1.0), ui.Color.from_rgb(0xb6c7e5, 1.0), dark).with_alpha(show * (0.45 + 0.55 * solid))
+    let faded = ink.with_alpha(0.0)
+    let lift: f32 = 0.0
+    m.tri(f.at.sub(side), f.at.add(side), f.at.add(half), ink, ink, faded, lift)
+    m.tri(f.at.sub(side), f.at.add(side), f.at.sub(half), ink, ink, faded, lift)
+}
+
+/// How open to the wind a place is: bare heights most, forest not at all.
+fn exposed(t: freeski.terrain.Terrain, x: f32, y: f32, z: f32) -> f32 {
+    (0.35 + 0.65 * std.f32.smoothstep(550.0, 850.0, z)) * std.f32.clamp(1.0 - t.wood_at(x, y) * 3.0, 0.0, 1.0)
+}
+
+/// Low wisps of snow that snake along the ground with the gusts.
+fn wisps(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, speed: f32, time: f32) {
+    let clear = std.f32.smoothstep(4.0, 14.0, speed)
+    if clear <= 0.0 { return }
+    let eye = m.cam.eye
+    let blown = GUST.times(time)
+    let (ci, cj) = (std.f32.floor((eye.x - blown.x) / WISP_GAP).to_i64(), std.f32.floor((eye.y - blown.y) / WISP_GAP).to_i64())
+    let span = std.f32.ceil(WISP_REACH / WISP_GAP).to_i64()
+    for j in cj - span..=cj + span {
+        for i in ci - span..=ci + span {
+            let chance = freeski.terrain.noise(i, j, 190)
+            if chance > 0.62 { continue }
+            let x = (i.to_f32() + freeski.terrain.noise(i, j, 191)) * WISP_GAP + blown.x
+            let y = (j.to_f32() + freeski.terrain.noise(i, j, 192)) * WISP_GAP + blown.y
+            let away = std.f32.hypot(x - eye.x, y - eye.y)
+            if away > WISP_REACH || !freeski.terrain.inside(x, y) || !m.cam.sees(freeski.space.v3(x, y, eye.z - 3.0), 5.0) { continue }
+            let near = std.f32.smoothstep(1.5, 5.0, away) * std.f32.clamp((WISP_REACH - away) / 12.0, 0.0, 1.0)
+            let gust = std.f32.clamp(freeski.scene.drift(x - blown.x * 1.6, y - blown.y * 1.6, 17.0, 193) * 2.6 - 0.6, 0.0, 1.0)
+            let show = clear * near * gust * exposed(t, x, y, eye.z)
+            if show > 0.04 { wisp(mut m, t, x, y, i * 4096 + j, time, show) }
+        }
+    }
+}
+
+/// One wisp: a veil that bends, thins out at both ends and casts a faint shade beside it.
+fn wisp(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, x: f32, y: f32, seed: i64, time: f32, show: f32) {
+    let ahead = GUST.unit()
+    let (a, b) = (freeski.terrain.noise(seed, 1, 194), freeski.terrain.noise(seed, 2, 194))
+    let long = 1.6 + 2.6 * a
+    let white = ui.Color.from_rgb(0xffffff, 0.85 * show)
+    let shade = ui.Color.from_rgb(0x93abd6, 0.45 * show)
+    let last: [freeski.space.V3; 4] = [freeski.space.V3 {}, freeski.space.V3 {}, freeski.space.V3 {}, freeski.space.V3 {}]
+    let before: f32 = 0.0
+    for k in 0..=WISP_PARTS {
+        let f = k.to_f32() / WISP_PARTS.to_f32()
+        let body = std.f32.sin(f * std.f32.PI)
+        let bend = 0.22 * std.f32.sin(f * 5.0 + b * 6.0 + time * 1.7)
+        let (px, py) = (x + ahead.x * (f - 0.5) * long - ahead.y * bend, y + ahead.y * (f - 0.5) * long + ahead.x * bend)
+        let core = t.at(px, py).add(freeski.space.v3(0.0, 0.0, 0.03 + 0.12 * body))
+        let out = freeski.space.v3(ahead.y, -ahead.x, 0.0).times((0.1 + 0.2 * b) * (0.4 + 0.6 * body))
+        let next = [core.sub(out), core, core.add(out).sub(freeski.space.v3(0.0, 0.0, 0.05)), core.add(out.times(2.2)).sub(freeski.space.v3(0.0, 0.0, 0.1))]
+        let inks = [white.with_alpha(0.0), white, shade, shade.with_alpha(0.0)]
+        if k > 0 {
+            for c in 1..4u64 {
+                let (p, q) = (inks[c - 1], inks[c])
+                m.tri(last[c - 1], last[c], next[c], p.with_alpha(p.a * before), q.with_alpha(q.a * before), q.with_alpha(q.a * body), 0.6)
+                m.tri(last[c - 1], next[c], next[c - 1], p.with_alpha(p.a * before), q.with_alpha(q.a * body), p.with_alpha(p.a * body), 0.6)
+            }
+        }
+        last = next
+        before = body
+    }
+}

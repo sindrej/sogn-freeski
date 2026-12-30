@@ -1,0 +1,95 @@
+/// Developer tool: records a scripted ride to a WAV file, or tries the sound device quietly for two seconds.
+///
+/// usage: blood run --release freeski.recording.main -- OUT.wav [DROP SECONDS]
+///        blood run --release freeski.recording.main -- device
+namespace freeski.recording
+
+@derive(Copy)
+struct Press { pedal: freeski.Pedal, from: f32, to: f32 }
+
+const SCRIPT: [Press; 9] = [
+    Press { pedal: .Tuck, from: 1.0, to: 9.0 },
+    Press { pedal: .Jump, from: 6.0, to: 6.1 },
+    Press { pedal: .Left, from: 10.0, to: 11.2 },
+    Press { pedal: .Right, from: 11.6, to: 13.6 },
+    Press { pedal: .Left, from: 14.0, to: 15.2 },
+    Press { pedal: .Brake, from: 17.0, to: 19.0 },
+    Press { pedal: .Tuck, from: 20.0, to: 60.0 },
+    Press { pedal: .Jump, from: 24.0, to: 24.1 },
+    Press { pedal: .Jump, from: 32.0, to: 32.1 },
+]
+/// Pictures a second, and blocks of sound for each: 16 ms.
+const PICTURES: f32 = 62.5
+const BLOCKS: u64 = 12
+const QUIET: f32 = 0.05
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+fn fixed(x: f32) -> str { audio.fmt_fixed(x, 2) }
+
+fn record(path: str, drop: u64, seconds: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, audio.Error } {
+    let g = freeski.Game.new()
+    g.start(drop)
+    let p = freeski.sound.Player {}
+    p.synth.set_open(true)
+    let samples: Vec<f32> = []
+    let spent: u64 = 0
+    let slowest: u64 = 0
+    let pictures = (seconds.to_f32() * PICTURES).to_u64()
+    for k in 0..pictures {
+        let at = k.to_f32() / PICTURES
+        for press in SCRIPT {
+            if at >= press.from && at < press.from + 1.0 / PICTURES { g.hold(press.pedal, true) }
+            if at >= press.to && at < press.to + 1.0 / PICTURES { g.hold(press.pedal, false) }
+        }
+        g.advance(1.0 / PICTURES)
+        let from = std.perf.now_ns()
+        p.notice(g.mountain, g.ride, true)
+        let heard = freeski.sound.cue(g.mountain, g.ride, g.controls)
+        p.synth.render(heard, BLOCKS, mut samples)
+        let took = std.perf.now_ns() - from
+        spent += took
+        slowest = std.num.max(slowest, took)
+        if k % 25 == 0 {
+            say("${fixed(at)} s  ${fixed(heard.speed * 3.6)} km/h  loose ${fixed(heard.loose)}  rock ${fixed(heard.rock)}  skid ${fixed(heard.skid)}  lean ${fixed(heard.lean)}${if heard.airborne { "  air" } else { "" }}${if heard.grinding { "  rail" } else { "" }}${if heard.tumbling { "  crash" } else { "" }}")?
+        }
+    }
+    std.sys.Fs.write(path, audio.encode_wav_i16(audio.Buffer { sample_rate: audio.SR, samples: move samples })?)?
+    say("${spent / pictures / 1000} us for each 16 ms of sound, ${slowest / 1000} us at most")?
+}
+
+/// Plays a faint wind the way the game does, and tells what the device took.
+fn try_device() needs { freeski.speaker.Speaker, freeski.speaker.Native, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let s = freeski.synth.Synth.new(1)
+    let samples: Vec<f32> = []
+    s.set_open(true)
+    freeski.speaker.Speaker.open()
+    let from = std.perf.now_ns()
+    let ready: u64 = 0
+    while std.perf.now_ns() - from < 2_000_000_000 {
+        if freeski.speaker.Speaker.playing() {
+            if ready == 0 { ready = std.perf.now_ns() - from }
+            let queued = freeski.speaker.Speaker.queued()
+            if queued < freeski.speaker.LEAD {
+                samples.clear()
+                s.render(freeski.synth.Cue { speed: 14.0 }, (freeski.speaker.LEAD - queued) / freeski.synth.BLOCK, mut samples)
+                for x in mut samples { x *= QUIET }
+                freeski.speaker.Speaker.write(samples)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(16))
+    }
+    let (pulled, underruns) = (freeski.speaker.Native.pulled(), freeski.speaker.Native.underruns())
+    let closing = std.perf.now_ns()
+    freeski.speaker.Speaker.close()
+    say("ready after ${ready / 1000000} ms, $pulled frames taken, $underruns underruns, closed in ${(std.perf.now_ns() - closing) / 1000000} ms")?
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, audio.Error } {
+    provide { std.sys.Host, freeski.speaker.Native, freeski.speaker.Speaker.Live } {
+        let args = std.os.args()
+        if args[0] == "device" { try_device()?; return }
+        let chosen = args.len() > 2
+        record(args[0], if chosen { std.num.parse_u64(args[1])? } else { 0 }, if chosen { std.num.parse_u64(args[2])? } else { 40 })?
+    }
+}

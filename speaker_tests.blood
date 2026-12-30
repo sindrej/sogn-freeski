@@ -1,0 +1,51 @@
+namespace freeski.speaker
+
+fn level(at: u64) -> f32 { 0.25 + 0.0001 * (at % 100).to_f32() }
+
+test "the ring gives back what was written, and fades before it runs dry" {
+    provide { Native } {
+        let out: Vec<f32> = Vec.filled(1024, 1.0)
+        Native.pull(mut out)
+        for x in out { assert x == 0.0 }
+        assert Native.queued() == 0 && Native.underruns() == 0 && !Native.playing()
+
+        let (wrote, read): (u64, u64) = (0, 0)
+        let last: f32 = 0.0
+        let samples: Vec<f32> = []
+        for _ in 0..60u64 {
+            samples.clear()
+            for _ in 0..700u64 {
+                samples.push(level(wrote))
+                samples.push(-level(wrote))
+                wrote += 1
+            }
+            Native.write(samples)
+            if Native.queued() < 1400 { continue }
+            while Native.queued() > 800 {
+                Native.pull(mut out)
+                for i in 0..512u64 {
+                    assert out[i * 2] == -out[i * 2 + 1] && std.f32.abs(out[i * 2] - last) < 0.012
+                    if read > 256 { assert std.f32.abs(out[i * 2] - level(read)) < 0.0001 }
+                    last = out[i * 2]
+                    read += 1
+                }
+            }
+        }
+        for _ in 0..4u64 {
+            Native.pull(mut out)
+            for i in 0..512u64 {
+                assert std.f32.abs(out[i * 2] - last) < 0.012
+                last = out[i * 2]
+            }
+        }
+        assert last == 0.0 && Native.underruns() == 1 && Native.pulled() == wrote
+
+        Native.write(samples[0..1000])
+        Native.pull(mut out)
+        for x in out { assert x == 0.0 }
+        assert Native.queued() == 500
+
+        for _ in 0..40u64 { Native.write(samples) }
+        assert Native.queued() == 16384
+    }
+}

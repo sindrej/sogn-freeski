@@ -1,0 +1,86 @@
+namespace freeski.drift_snow
+
+fn camera(eye: freeski.space.V3, heading: f32) -> freeski.mesh.Camera {
+    freeski.mesh.Camera.look(eye, eye.add(freeski.space.compass(heading).times(10.0)).add(freeski.space.v3(0.0, 0.0, -1.5)), 1200.0, 750.0)
+}
+
+fn over_snow(t: freeski.terrain.Terrain) -> freeski.space.V3 { t.at(1590.0, 2714.0).add(freeski.space.v3(0.0, 0.0, 1.5)) }
+
+/// How far the nearest of `flakes` is from a point.
+fn nearest(flakes: Vec<Flake>, at: freeski.space.V3) -> f32 {
+    let best: f32 = 1000.0
+    for f in flakes { best = std.f32.min(best, f.at.sub(at).length()) }
+    best
+}
+
+test "crystals keep their place in the air while the camera moves and turns" {
+    let t = freeski.terrain.load()
+    let eye = over_snow(t)
+    let first = flakes(camera(eye, 2.9), t, 16.0, 40.0)
+    let next = camera(eye.add(freeski.space.compass(2.9).times(0.27)), 2.93)
+    let moved = flakes(next, t, 16.0, 40.0)
+    let (kept, brightest): (u64, f32) = (0, 0.0)
+    for f in first {
+        let v = next.view(f.at)
+        let left = std.f32.abs(v.x) * next.focal / v.z > 600.0 || std.f32.abs(v.y) * next.focal / v.z > 375.0
+        if nearest(moved, f.at) < 0.001 { kept += 1 } else if !left { brightest = std.f32.max(brightest, f.show) }
+    }
+    assert brightest < 0.2
+    assert kept * 10 > first.len() * 8
+}
+
+test "crystals drift with the wind from one frame to the next" {
+    let t = freeski.terrain.load()
+    let cam = camera(over_snow(t), 2.9)
+    let first = flakes(cam, t, 16.0, 40.0)
+    let next = flakes(cam, t, 16.0, 40.0166667)
+    let kept: u64 = 0
+    for f in first { if nearest(next, f.at.add(WIND.times(0.0166667))) < 0.003 { kept += 1 } }
+    assert kept * 10 > first.len() * 9
+}
+
+test "a crystal never jumps in or out at full strength" {
+    let t = freeski.terrain.load()
+    let eye = over_snow(t)
+    let first = flakes(camera(eye, 2.9), t, 16.0, 40.0)
+    let faster = flakes(camera(eye, 2.9), t, 16.1, 40.0)
+    let brightest: f32 = 0.0
+    for f in faster { if nearest(first, f.at) > 0.001 { brightest = std.f32.max(brightest, f.show) } }
+    assert faster.len() > first.len() && brightest < 0.2
+}
+
+test "the air is clear for a skier who stands still and fuller the faster it goes" {
+    let t = freeski.terrain.load()
+    let cam = camera(over_snow(t), 2.9)
+    let before: u64 = 0
+    assert flakes(cam, t, 0.0, 40.0).len() == 0
+    for speed in [8.5f32, 14.0, 22.0] {
+        let n = flakes(cam, t, speed, 40.0).len()
+        assert n > before
+        before = n
+    }
+    let g = freeski.Game.new()
+    g.ride.vel = freeski.space.V3 {}
+    let m = freeski.mesh.Mesh.new(cam)
+    paint(mut m, g.mountain, g.ride)
+    assert m.sorted().len() == 0
+}
+
+test "the snow in the air stays within its budget and is the same every time" {
+    let g = freeski.Game.new()
+    g.ride.vel = freeski.space.v3(20.0, -20.0, -4.0)
+    let most: u64 = 0
+    for k in 0..8u64 {
+        let cam = camera(over_snow(g.mountain), k.to_f32() * 0.8)
+        g.ride.time = k.to_f32() * 31.0
+        let m = freeski.mesh.Mesh.new(cam)
+        let again = freeski.mesh.Mesh.new(cam)
+        paint(mut m, g.mountain, g.ride)
+        paint(mut again, g.mountain, g.ride)
+        let (a, b) = (m.sorted(), again.sorted())
+        assert a.len() == b.len()
+        for i in 0..a.len() { assert a[i].a.to_array()[0] == b[i].a.to_array()[0] && a[i].b.to_array()[1] == b[i].b.to_array()[1] }
+        most = std.num.max(most, a.len())
+    }
+    assert most > 300 && most < 2400
+}

@@ -4,6 +4,8 @@ namespace freeski.trail
 const MARKS: u64 = 90
 const MARK_GAP: f32 = 0.9
 const PUFFS: u64 = 110
+/// Most puffs thrown up in a second, so that each lives out its time before its place is needed.
+const MOST: f32 = 100.0
 /// Single grains drawn with each puff.
 const GRAINS: i64 = 7
 
@@ -50,10 +52,12 @@ pub fn Trail.update(mut s: Trail, t: freeski.terrain.Terrain, r: freeski.ride.Ri
         if crashed && !s.fell { s.burst(r, 40, 3.6) }
         let deep = 1.0 - t.groom_at(r.pos.x, r.pos.y)
         let effort = std.f32.abs(r.lean) * 26.0 + if c.brake { 45.0 } else { 0.0 } + deep * 22.0
-        s.owed += if speed > 3.0 { effort * std.f32.min(speed / 14.0, 1.6) * seconds } else { 0.0 }
+        let wake = wake(speed, deep)
+        let thrown = if speed > 3.0 { effort * std.f32.min(speed / 14.0, 1.6) } else { 0.0 }
+        s.owed += std.f32.min(thrown + wake, MOST) * seconds
         while s.owed >= 1.0 {
             s.owed -= 1.0
-            s.throw(r, 1.0 + deep * 0.6)
+            if s.chance() * (thrown + wake) < wake { s.stir(r, deep) } else { s.throw(r, 1.0 + deep * 0.6) }
         }
         if !crashed { s.mark(t, r, deep, !s.flew) }
     }
@@ -93,6 +97,19 @@ fn Trail.throw(mut s: Trail, r: freeski.ride.Ride, size: f32) {
     from = from.add(ahead.times(across * 1.2))
     out = out.add(ahead.times(across * std.f32.min(r.speed() * 0.85, 10.0)))
     s.add(from, r.vel.times(0.35).add(out).add(freeski.space.v3(0.0, 0.0, 1.0 + 1.8 * s.chance())), 0.5 * size)
+}
+
+/// Puffs a second that the skis whirl up just by running, more in loose snow.
+fn wake(speed: f32, deep: f32) -> f32 { std.f32.smoothstep(6.0, 21.0, speed) * (30.0 + 50.0 * deep) }
+
+/// One low puff whirled up beside or behind a ski, left hanging as the skier runs on.
+fn Trail.stir(mut s: Trail, r: freeski.ride.Ride, deep: f32) {
+    let ahead = freeski.space.compass(r.heading)
+    let side: f32 = if s.chance() < 0.5 { -1.0 } else { 1.0 }
+    let right = freeski.space.v3(ahead.y, -ahead.x, 0.0).times(side)
+    let from = r.pos.sub(ahead.times(0.2 + 0.8 * s.chance())).add(right.times(0.2)).add(freeski.space.v3(0.0, 0.0, 0.05))
+    let out = right.times(0.4 + (0.8 + deep) * s.chance()).add(freeski.space.v3(0.0, 0.0, 0.5 + (0.8 + 0.9 * deep) * s.chance()))
+    s.add(from, r.vel.times(0.4 + 0.2 * s.chance()).add(out), 0.28 + 0.34 * deep)
 }
 
 fn Trail.add(mut s: Trail, at: freeski.space.V3, vel: freeski.space.V3, size: f32) {

@@ -1,0 +1,199 @@
+namespace freeski.synth
+
+/// What a stretch of sound measures: loudness, highest sample, greatest step between samples, and
+/// how often it changes sign in a second.
+@derive(Copy, Show)
+struct Reading { rms: f32, peak: f32, step: f32, crossings: f32 }
+
+fn read(samples: [f32]) -> Reading {
+    let (sum, peak, step, crossings) = (0.0f32, 0.0f32, 0.0f32, 0u64)
+    let frames = samples.len() / 2
+    for i in 0..frames {
+        let x = samples[i * 2]
+        assert std.f32.is_finite(x) && std.f32.is_finite(samples[i * 2 + 1])
+        sum += x * x
+        peak = std.f32.max(peak, std.f32.max(std.f32.abs(x), std.f32.abs(samples[i * 2 + 1])))
+        if i > 0 {
+            let old = samples[i * 2 - 2]
+            step = std.f32.max(step, std.f32.abs(x - old))
+            if x * old < 0.0 { crossings += 1 }
+        }
+    }
+    Reading { rms: (sum / frames.to_f32()).sqrt(), peak, step, crossings: crossings.to_f32() * RATE / frames.to_f32() }
+}
+
+fn seconds(s: f32) -> u64 { (s * RATE).to_u64() / BLOCK }
+
+/// Some seconds of a sound that has settled.
+fn steady(cue: Cue) -> Reading {
+    let s = Synth.new(7)
+    s.set_open(true)
+    let out: Vec<f32> = []
+    s.render(cue, seconds(1.0), mut out)
+    out.clear()
+    s.render(cue, seconds(6.0), mut out)
+    read(out)
+}
+
+fn decibels(r: Reading) -> f32 { audio.lin_to_db(r.rms.to_f64()) }
+
+fn kmh(speed: f32) -> Cue { Cue { speed: speed / 3.6, airborne: false } }
+
+test "wind and snow grow louder and brighter with speed" {
+    let (slow, usual, fast) = (steady(kmh(15.0)), steady(kmh(50.0)), steady(kmh(90.0)))
+    dbg((decibels(slow), decibels(usual), decibels(fast)))
+    assert decibels(slow) < -38.0
+    assert decibels(usual) > decibels(slow) + 12.0 && decibels(usual) > -29.0
+    assert decibels(fast) > decibels(usual) + 6.0 && decibels(fast) < -12.0
+}
+
+test "the wind alone gets brighter with speed, opens up in the air and softens in a tuck" {
+    let last: f32 = 0.0
+    for speed in [15.0f32, 30.0, 50.0, 70.0, 90.0] {
+        let air = Cue { airborne: true, ..kmh(speed) }
+        let r = steady(air)
+        dbg((speed, r, decibels(r)))
+        assert r.crossings > last
+        last = r.crossings
+    }
+    let upright = steady(Cue { rock: 1.0, ..kmh(60.0) })
+    let tucked = steady(Cue { rock: 1.0, tuck: true, ..kmh(60.0) })
+    assert tucked.rms < upright.rms && tucked.crossings < upright.crossings
+}
+
+test "standing still leaves only a faint breeze" {
+    let still = decibels(steady(Cue {}))
+    dbg(still)
+    assert still < -45.0 && still > -70.0
+}
+
+test "each surface sounds in its own way" {
+    let groomed = steady(kmh(50.0))
+    let loose = steady(Cue { loose: 1.0, ..kmh(50.0) })
+    let rock = steady(Cue { rock: 1.0, ..kmh(50.0) })
+    let skid = steady(Cue { skid: 1.0, ..kmh(50.0) })
+    let rail = steady(Cue { grinding: true, ..kmh(50.0) })
+    for r in [groomed, loose, rock, skid, rail] { dbg((decibels(r), r.crossings, r.peak)) }
+    assert loose.crossings < groomed.crossings * 0.75
+    assert skid.rms > groomed.rms * 1.4
+    for r in [loose, rock, skid, rail] { assert r.rms > 0.02 && r.rms < 0.25 }
+}
+
+test "the skis fall silent in the air" {
+    let s = Synth.new(3)
+    s.set_open(true)
+    let out: Vec<f32> = []
+    let ride = Cue { skid: 1.0, loose: 0.5, rock: 0.3, ..kmh(50.0) }
+    s.render(ride, seconds(0.5), mut out)
+    assert s.hiss.now > 0.05 && s.loose.now > 0.05 && s.scrape.now > 0.05 && s.rock.now > 0.05
+    s.render(Cue { airborne: true, ..ride }, seconds(0.3), mut out)
+    assert s.hiss.now == 0.0 && s.loose.now == 0.0 && s.scrape.now == 0.0 && s.rock.now == 0.0
+}
+
+test "impacts are heard, harder ones louder" {
+    let last: f32 = 0.0
+    for force in [0.0f32, 0.3, 1.0] {
+        let s = Synth.new(5)
+        s.set_open(true)
+        let out: Vec<f32> = []
+        s.render(Cue {}, seconds(0.3), mut out)
+        out.clear()
+        s.hit(.Thump, force)
+        s.render(Cue {}, seconds(0.15), mut out)
+        let r = read(out)
+        dbg((force, r))
+        assert r.rms > last * 1.5
+        last = r.rms
+    }
+    for hit in [Hit.Pop, Hit.Clang] {
+        let s = Synth.new(5)
+        s.set_open(true)
+        s.hit(hit, 1.0)
+        let out: Vec<f32> = []
+        s.render(Cue {}, seconds(0.3), mut out)
+        dbg(read(out))
+        assert read(out).rms > 0.01
+    }
+}
+
+test "any input keeps the sound finite and below the ceiling" (seed: u64) {
+    let odd: [f32; 8] = [0.0, 1.0, -1.0, 30.0, 1.0e30, std.f32.INFINITY, -std.f32.INFINITY, std.f32.NAN]
+    let state = seed
+    let s = Synth.new(seed)
+    s.set_open(true)
+    let out: Vec<f32> = []
+    for _ in 0..200u64 {
+        let v: [f32; 6] = [0.0; 6]
+        for k in 0..6u64 { v[k] = odd[(audio.rng_u01(mut state) * 8.0).to_u64()] }
+        let flags = (audio.rng_u01(mut state) * 16.0).to_u64()
+        for hit in [Hit.Pop, Hit.Thump, Hit.Clang] { s.hit(hit, v[5]) }
+        s.render(Cue { speed: v[0], loose: v[1], rock: v[2], skid: v[3], lean: v[4], tuck: flags & 1 > 0, airborne: flags & 2 > 0, grinding: flags & 4 > 0, tumbling: flags & 8 > 0 }, 8, mut out)
+    }
+    assert read(out).peak <= CEILING
+}
+
+test "impacts start and fades run without a click" {
+    let s = Synth.new(4)
+    let out: Vec<f32> = []
+    for k in 0..12u64 {
+        s.set_open(k % 4 != 3)
+        if k % 2 == 1 { s.hit(.Thump, 1.0) }
+        s.render(Cue {}, 1 + k * 5, mut out)
+    }
+    dbg(read(out))
+    assert read(out).step < 0.04
+}
+
+test "sudden changes make no clicks" {
+    let cues: [Cue; 5] = [Cue {}, Cue { skid: 1.0, lean: 1.0, ..kmh(88.0) }, Cue { airborne: true, ..kmh(88.0) }, Cue { loose: 1.0, lean: -1.0, ..kmh(60.0) }, Cue { grinding: true, ..kmh(50.0) }]
+    let calm: f32 = 0.0
+    for cue in cues { calm = std.f32.max(calm, steady(cue).step) }
+    let s = Synth.new(11)
+    let out: Vec<f32> = []
+    for k in 0..240u64 {
+        s.set_open(k % 7 != 6)
+        s.render(cues[k * 3 % 5], 10 + k % 13, mut out)
+    }
+    dbg((calm, read(out).step))
+    assert read(out).step < calm * 1.2
+}
+
+test "the sound opens from silence and closes to it within a fade" {
+    let s = Synth.new(2)
+    let out: Vec<f32> = []
+    s.render(kmh(80.0), 20, mut out)
+    assert read(out).peak == 0.0 && s.silent()
+    s.set_open(true)
+    s.render(kmh(80.0), 1, mut out)
+    assert read(out).peak < 0.02
+    s.render(kmh(80.0), 500, mut out)
+    s.set_open(false)
+    assert !s.silent()
+    s.render(kmh(80.0), FADE_BLOCKS, mut out)
+    assert s.silent() && out[out.len() - 1] == 0.0
+}
+
+test "the same ride always sounds the same" {
+    let (a, b) = (Synth.new(9), Synth.new(9))
+    let (left, right): (Vec<f32>, Vec<f32>) = ([], [])
+    a.set_open(true)
+    b.set_open(true)
+    a.render(kmh(50.0), 40, mut left)
+    for _ in 0..40u64 { b.render(kmh(50.0), 1, mut right) }
+    assert left == right
+}
+
+test "a picture's worth of sound takes little time" {
+    let s = Synth.new(1)
+    s.set_open(true)
+    let out: Vec<f32> = Vec.with_capacity(12 * BLOCK * 2)
+    let best = std.u64.MAX
+    for _ in 0..50u64 {
+        out.clear()
+        let from = std.perf.now_ns()
+        s.render(Cue { skid: 1.0, ..kmh(60.0) }, 12, mut out)
+        best = std.num.min(best, std.perf.now_ns() - from)
+    }
+    dbg(best)
+    assert best < 3_000_000
+}

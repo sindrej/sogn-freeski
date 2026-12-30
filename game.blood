@@ -4,6 +4,40 @@ namespace freeski
 pub const MAX_FRAME: f32 = 0.05
 const FINISH_REACH: f32 = 70.0
 
+/// How far behind the skier the camera rides, in metres: at a standstill, at full speed and in a jump.
+const BACK_SLOW: f32 = 5.6
+const BACK_FAST: f32 = 3.7
+const BACK_JUMP: f32 = 5.9
+/// How high it rides over the skier's feet.
+const UP_SLOW: f32 = 2.3
+const UP_FAST: f32 = 1.35
+const UP_JUMP: f32 = 2.6
+/// How high it keeps over the snow below it.
+const CLEAR_SLOW: f32 = 1.6
+const CLEAR_FAST: f32 = 1.35
+/// How much shorter the lens gets at full speed, for a wider view.
+const WIDEN: f32 = 0.34
+/// How far it lowers its gaze at full speed, in metres at the point it looks at.
+const LOOK_DOWN: f32 = 0.5
+/// How far it lowers its gaze for each metre it is lifted over a steep slope or a crest.
+const LOOK_AFTER: f32 = 0.2
+/// Metres it falls behind, or closes in, for each m/s the speed is ahead of its own, and the most of that.
+const SURGE: f32 = 0.2
+const MOST_SURGE: f32 = 0.5
+/// How far it banks in a full turn, in radians.
+const BANK: f32 = 0.06
+/// Trembling at full speed on a groomed piste, in metres, and what loose snow and rock add as shares of it.
+/// Only the eye moves, never the gaze, so the near snow trembles while the horizon stays calm.
+const TREMBLE: f32 = 0.02
+const LOOSE_TREMBLE: f32 = 0.5
+const ROCK_TREMBLE: f32 = 1.0
+/// How soon the trembling fades out at a take-off, in seconds.
+const TREMBLE_FADE: f32 = 0.15
+/// Downward speed a landing gives the camera for each m/s of impact, and how stiffly it springs back.
+const KICK: f32 = 0.3
+const MOST_KICK: f32 = 2.6
+const KICK_SPRING: f32 = 12.0
+
 @derive(Copy, Eq, Show)
 pub enum Screen { Menu, Ride, Wardrobe, Map }
 
@@ -22,6 +56,7 @@ pub enum Msg {
     Hold { pedal: Pedal, down: bool }
     ReleaseAll
     ToggleMap
+    ToggleSound
     /// The pointer is over these metres on the full map.
     Hover { x: f32, y: f32 }
     DropAt { x: f32, y: f32 }
@@ -36,6 +71,20 @@ struct Chase {
     /// The skier's speed and height.
     pace: f32 = 0.0
     level: f32 = 0.0
+    /// How fast the skier climbs, in m/s.
+    climb: f32 = 0.0
+    /// Metres it lags behind while the skier gains speed; less than none while braking.
+    surge: f32 = 0.0
+    /// How far it banks to the right, in radians.
+    bank: f32 = 0.0
+    /// How far it trembles, in metres.
+    tremble: f32 = 0.0
+    /// Metres it is knocked down by a landing, and how fast that grows.
+    kick: f32 = 0.0
+    kick_speed: f32 = 0.0
+    /// Whether the skier was in the air at the last step, and the velocity then.
+    aloft: bool = false
+    vel: freeski.space.V3 = freeski.space.V3 {}
     /// How far it has pulled back for a jump, from 0 to 1.
     flight: f32 = 0.0
     /// Metres it is lifted to see over the snow.
@@ -51,6 +100,8 @@ pub struct Game {
     pub ride: freeski.ride.Ride
     pub controls: freeski.ride.Controls = freeski.ride.Controls {}
     pub outfit: freeski.look.Outfit = freeski.look.Outfit {}
+    /// Whether the player wants sound.
+    pub sound: bool = true
     pub eye: freeski.space.V3
     pub target: freeski.space.V3
     chase: Chase = Chase {}
@@ -143,6 +194,32 @@ fn Game.clear_view(g: Game, eye: freeski.space.V3, margin: f32) -> f32 {
 /// Part of the way to go in `seconds` at `rate` per second.
 fn easing(rate: f32, seconds: f32) -> f32 { 1.0 - std.f32.exp(-rate * seconds) }
 
+/// How much of the change from a standstill to full speed the camera makes at `pace` m/s; most of it by 60 km/h.
+fn rush(pace: f32) -> f32 { 0.86 * std.f32.smoothstep(3.0, 16.0, pace) + 0.14 * std.f32.smoothstep(16.0, 34.0, pace) }
+
+/// How far the snow under the skier makes the camera tremble, in metres.
+fn Game.roughness(g: Game, pace: f32) -> f32 {
+    if g.ride.airborne { return 0.0 }
+    let (x, y) = (g.ride.pos.x, g.ride.pos.y)
+    let snow = 1.0 + LOOSE_TREMBLE * (1.0 - g.mountain.groom_at(x, y)) + ROCK_TREMBLE * g.mountain.rock_at(x, y)
+    TREMBLE * snow * std.f32.smoothstep(5.0, 26.0, pace)
+}
+
+/// Knocks the camera down when the skier lands, and lets it spring back without swinging over.
+fn Chase.recoil(mut c: Chase, g: Game, seconds: f32) {
+    let r = g.ride
+    if c.aloft && !r.airborne {
+        let impact = r.vel.sub(c.vel).dot(g.mountain.normal(r.pos.x, r.pos.y))
+        c.kick_speed += std.f32.clamp(impact * KICK, 0.0, MOST_KICK)
+    }
+    c.aloft = r.airborne
+    c.vel = r.vel
+    let left = std.f32.exp(-KICK_SPRING * seconds)
+    let drive = c.kick_speed + KICK_SPRING * c.kick
+    c.kick = (c.kick + drive * seconds) * left
+    c.kick_speed = (c.kick_speed - KICK_SPRING * drive * seconds) * left
+}
+
 /// Moves the chase camera on by `seconds`; a long time puts it in place at once.
 pub fn Game.follow(mut g: Game, seconds: f32) {
     let c = g.chase
@@ -152,34 +229,58 @@ pub fn Game.follow(mut g: Game, seconds: f32) {
     let turn = 1.5 + (if r.airborne { 1.5 } else { 4.5 }) * std.f32.smoothstep(1.0, 8.0, pace)
     c.course = freeski.space.wrap(c.course + freeski.space.wrap(way - c.course) * easing(turn, seconds))
     c.pace += (r.speed() - c.pace) * easing(1.6, seconds)
-    c.level += (r.pos.z - c.level) * easing(if r.airborne { 7.0 } else { 9.0 }, seconds)
+    c.surge += (std.f32.clamp((r.speed() - c.pace) * SURGE, -MOST_SURGE, MOST_SURGE) - c.surge) * easing(3.0, seconds)
+    c.climb += (r.vel.z - c.climb) * easing(8.0, seconds)
+    c.level = r.pos.z + (c.level + c.climb * seconds - r.pos.z) * std.f32.exp(-8.0 * seconds)
     let aloft = if r.airborne && r.crash_left <= 0.0 { std.f32.smoothstep(0.1, 0.5, r.air_time) } else { 0.0 }
     c.flight += (aloft - c.flight) * easing(if aloft > c.flight { 3.0 } else { 1.6 }, seconds)
+    c.bank += (BANK * r.lean * std.f32.smoothstep(4.0, 14.0, pace) - c.bank) * easing(4.0, seconds)
+    let most = TREMBLE * seconds / TREMBLE_FADE
+    c.tremble += std.f32.clamp(g.roughness(c.pace) - c.tremble, -most * (1.0 + LOOSE_TREMBLE + ROCK_TREMBLE), most)
+    c.recoil(g, seconds)
 
+    let quick = rush(c.pace)
     let back = freeski.space.compass(c.course)
     let base = freeski.space.v3(r.pos.x, r.pos.y, c.level)
-    let eye = base.sub(back.times(5.6 + c.pace * 0.07 + c.flight * 1.5)).add(freeski.space.v3(0.0, 0.0, 2.3 + c.pace * 0.012 + c.flight * 0.5))
-    let floor = std.f32.max(eye.z, g.mountain.height(eye.x, eye.y) + 1.6)
+    let far = std.f32.lerp(std.f32.lerp(BACK_SLOW, BACK_FAST, quick) + c.surge, BACK_JUMP, c.flight)
+    let eye = base.sub(back.times(far))
+    eye.z += std.f32.lerp(std.f32.lerp(UP_SLOW, UP_FAST, quick), UP_JUMP, c.flight)
+    let floor = std.f32.max(eye.z, g.mountain.height(eye.x, eye.y) + std.f32.lerp(std.f32.lerp(CLEAR_SLOW, CLEAR_FAST, quick), CLEAR_SLOW, c.flight))
     let rise = std.f32.min(std.f32.max(floor, g.clear_view(eye, 0.5)), floor + 14.0) - eye.z
-    c.rise += (rise - c.rise) * easing(if rise > c.rise { 9.0 } else { 2.0 }, seconds)
+    c.rise += (rise - c.rise) * easing(if rise > c.rise { 9.0 } else { 3.0 }, seconds)
     eye.z = std.f32.max(eye.z + c.rise, g.mountain.height(eye.x, eye.y) + 1.1)
     eye.z = std.f32.max(eye.z, std.f32.min(g.clear_view(eye, 0.1), eye.z + 14.0))
     g.eye = eye
-    g.target = base.add(back.times(5.0 - c.flight * 2.0)).add(freeski.space.v3(0.0, 0.0, 0.9))
+    g.target = base.add(back.times(5.0 - c.flight * 2.0))
+    g.target.z += 0.9 - LOOK_DOWN * quick * (1.0 - c.flight) - LOOK_AFTER * c.rise
     g.chase = c
+}
+
+/// A smooth wave from -1 to 1 without a beat the eye can follow, for trembling at 4 to 11 Hz.
+fn flutter(time: f32, phase: f32) -> f32 {
+    let t = time * std.f32.TAU
+    0.4 * std.f32.sin(t * 4.7 + phase) + 0.35 * std.f32.sin(t * 7.3 + phase * 2.3) + 0.25 * std.f32.sin(t * 10.9 + phase * 3.1)
 }
 
 /// The chase camera for a window of `w` by `h` points, seeing wider the faster the skier goes.
 pub fn Game.camera(g: Game, w: f32, h: f32) -> freeski.mesh.Camera {
+    let c = g.chase
     let cam = freeski.mesh.Camera.look(g.eye, g.target, w, h)
-    cam.focal *= 1.0 - 0.16 * std.f32.smoothstep(7.0, 32.0, g.chase.pace)
+    cam.focal *= 1.0 - WIDEN * rush(c.pace)
+    let (heave, sway) = (flutter(g.ride.time, 0.0) * c.tremble - c.kick, flutter(g.ride.time, 1.7) * c.tremble * 0.5)
+    cam.eye = cam.eye.add(cam.up.times(heave)).add(cam.right.times(sway))
+    let (sin, cos) = std.f32.sin_cos(c.bank)
+    let (right, up) = (cam.right, cam.up)
+    cam.right = right.times(cos).sub(up.times(sin))
+    cam.up = up.times(cos).add(right.times(sin))
     cam
 }
 
 pub fn Game.advance(mut g: Game, seconds: f32) {
     let gear = freeski.look.SKIS[g.outfit.skis].gear
     g.owed += std.f32.clamp(seconds, 0.0, MAX_FRAME)
-    while g.owed >= freeski.ride.DT {
+    // Rounded to the nearest step, so that uneven frame times on a steady screen give the same number of steps.
+    while g.owed >= freeski.ride.DT * 0.5 {
         g.ride.step(g.mountain, g.controls, gear)
         g.owed -= freeski.ride.DT
         g.follow(freeski.ride.DT)
@@ -261,6 +362,7 @@ pub fn on(mut g: Game, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .Hold { pedal, down } => g.hold(pedal, down)
         .ReleaseAll => g.controls = freeski.ride.Controls {}
         .ToggleMap => toggle_map(mut g, mut cmds)
+        .ToggleSound => g.sound = !g.sound
         .Hover { x, y } => if g.screen is .Map { g.hover = .Some((x, y)) }
         .DropAt { x, y } => if g.screen is .Map && freeski.terrain.inside(x, y) {
             g.drop_at(x, y)
