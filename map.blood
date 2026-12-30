@@ -1,0 +1,260 @@
+/// The round map in the corner: it turns with the skier, who always points up.
+namespace freeski.map
+
+const RINGS: u64 = 12
+const SPOKES: u64 = 48
+/// Metres between the heights that the curves are traced through.
+const CURVE_CELL: f32 = 12.0
+
+/// Turns world metres into points on a disc of radius `reach` around the skier.
+@derive(Copy)
+struct Disc { x: f32, y: f32, sin: f32, cos: f32, scale: f32, reach: f32 }
+
+/// Metres from the middle of the map to its rim.
+pub fn span(speed: f32) -> f32 { 190.0 + std.f32.min(speed, 35.0) * 4.0 }
+
+fn Disc.of(r: freeski.ride.Ride, reach: f32, metres: f32) -> Disc {
+    let (sin, cos) = std.f32.sin_cos(r.heading)
+    Disc { x: r.pos.x, y: r.pos.y, sin, cos, scale: reach / metres, reach }
+}
+
+/// Points right of and below the middle for a place on the mountain.
+fn Disc.to(d: Disc, x: f32, y: f32) -> (f32, f32) {
+    let (dx, dy) = ((x - d.x) * d.scale, (y - d.y) * d.scale)
+    (dx * d.cos - dy * d.sin, -(dx * d.sin + dy * d.cos))
+}
+
+/// The place on the mountain shown at a point on the map.
+fn Disc.from(d: Disc, px: f32, py: f32) -> (f32, f32) {
+    let (a, b) = (px / d.scale, -py / d.scale)
+    (d.x + a * d.cos + b * d.sin, d.y - a * d.sin + b * d.cos)
+}
+
+/// The part of the segment from `a` to `b` inside the circle of radius `r` around the origin.
+fn inside_circle(a: (f32, f32), b: (f32, f32), r: f32) -> Option<((f32, f32), (f32, f32))> {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let k = dx * dx + dy * dy
+    if k < 0.0001 { return .None }
+    let half = a.0 * dx + a.1 * dy
+    let root = half * half - k * (a.0 * a.0 + a.1 * a.1 - r * r)
+    if root <= 0.0 { return .None }
+    let s = root.sqrt()
+    let from = std.f32.max((-half - s) / k, 0.0)
+    let to = std.f32.min((-half + s) / k, 1.0)
+    if from >= to { return .None }
+    .Some(((a.0 + dx * from, a.1 + dy * from), (a.0 + dx * to, a.1 + dy * to)))
+}
+
+pub fn grade_ink(g: freeski.data.Grade) -> ui.Color {
+    ui.Color.from_rgb(match g { .Green => 0x27a35a, .Blue => 0x2277dd, .Red => 0xe03a3a, .Black => 0x15171c }, 1.0)
+}
+
+/// The colours of steep ground: from 30, from 40 and from 50 degrees.
+pub const STEEP: [u32; 3] = [0xf7d23e, 0xf08a24, 0xb3122e]
+
+/// Tints ground by its steepness in degrees.
+pub fn steep(ink: ui.Color, degrees: f32) -> ui.Color {
+    if degrees < 28.0 { return ink }
+    let warm = ui.Color.from_rgb(STEEP[0], 1.0)
+    warm = freeski.mesh.tint(warm, ui.Color.from_rgb(STEEP[1], 1.0), std.f32.clamp((degrees - 38.0) / 4.0, 0.0, 1.0))
+    warm = freeski.mesh.tint(warm, ui.Color.from_rgb(STEEP[2], 1.0), std.f32.clamp((degrees - 48.0) / 4.0, 0.0, 1.0))
+    freeski.mesh.tint(ink, warm, std.f32.clamp((degrees - 28.0) / 4.0, 0.0, 1.0) * 0.62)
+}
+
+/// Shaded ground colour of the full map at a place, with slopes measured over `e` metres each way.
+pub fn ground(t: freeski.terrain.Terrain, far: freeski.scenery.Scenery, x: f32, y: f32, e: f32) -> ui.Color {
+    let east = (far.height(t, x + e, y) - far.height(t, x - e, y)) / (2.0 * e)
+    let north = (far.height(t, x, y + e) - far.height(t, x, y - e)) / (2.0 * e)
+    if freeski.terrain.inside(x, y) { return lit(t, x, y, east * 1.5, north * 1.5) }
+    shaded(std.f32.clamp((820.0 - far.height(t, x, y)) / 330.0, 0.0, 0.55), 0.0, east * 1.5, north * 1.5)
+}
+
+fn lit(t: freeski.terrain.Terrain, x: f32, y: f32, east: f32, north: f32) -> ui.Color {
+    shaded(t.wood_at(x, y) * 0.75, t.rock_at(x, y), east, north)
+}
+
+fn shaded(forest: f32, rock: f32, east: f32, north: f32) -> ui.Color {
+    let light = std.f32.clamp(0.72 - (east - north) * 0.45, 0.35, 1.0)
+    let ink = freeski.mesh.tint(ui.Color.from_rgb(0xe8f0fa, 1.0), ui.Color.from_rgb(0x7fa394, 1.0), forest)
+    ink = freeski.mesh.tint(ink, ui.Color.from_rgb(0x3b3430, 1.0), std.f32.min(rock * 1.4, 0.95))
+    ui.Color { r: ink.r * light, g: ink.g * light, b: ink.b * light, a: 1.0 }
+}
+
+fn disc_ground(t: freeski.terrain.Terrain, d: Disc, px: f32, py: f32) -> ui.Color {
+    let (x, y) = d.from(px, py)
+    let e: f32 = 12.0
+    let z = t.height(x, y)
+    let ink = lit(t, x, y, (t.height(x + e, y) - z) / e, (t.height(x, y + e) - z) / e)
+    steep(ink, t.steepness(x, y)).with_alpha(0.94)
+}
+
+/// The heading to set off in: down the nearest piste, or straight down the slope away from pistes.
+pub fn downhill(t: freeski.terrain.Terrain, x: f32, y: f32) -> f32 {
+    let n = t.normal(x, y)
+    let best: f32 = 24.0
+    let heading = std.f32.atan2(n.x, n.y)
+    for run in freeski.data.RUNS {
+        for i in run.first + 1..run.first + run.count {
+            let (ax, ay) = freeski.data.RUN_POINTS[i - 1]
+            let (bx, by) = freeski.data.RUN_POINTS[i]
+            let away = freeski.terrain.segment_distance(x, y, ax, ay, bx, by)
+            if away >= best { continue }
+            best = away
+            let down = if t.height(ax, ay) >= t.height(bx, by) { 1.0f32 } else { -1.0 }
+            heading = std.f32.atan2((bx - ax) * down, (by - ay) * down)
+        }
+    }
+    heading
+}
+
+/// The shaded ground, as triangles around the middle of a square of side `2 * reach`.
+pub fn relief(t: freeski.terrain.Terrain, r: freeski.ride.Ride, reach: f32, metres: f32) -> Vec<ui.engine.TriInst> {
+    let d = Disc.of(r, reach, metres)
+    let dots: Vec<(f32, f32, ui.Color)> = Vec.with_capacity((RINGS + 1) * SPOKES)
+    for ring in 0..=RINGS {
+        for k in 0..SPOKES {
+            let (s, c) = std.f32.sin_cos(k.to_f32() * std.f32.TAU / SPOKES.to_f32())
+            let away = reach * ring.to_f32() / RINGS.to_f32()
+            dots.push((s * away, c * away, disc_ground(t, d, s * away, c * away)))
+        }
+    }
+    let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+    let out: Vec<ui.engine.TriInst> = Vec.with_capacity(RINGS * SPOKES * 2)
+    for ring in 0..RINGS {
+        for k in 0..SPOKES {
+            let next = (k + 1) % SPOKES
+            let a = dots[ring * SPOKES + k]
+            let b = dots[(ring + 1) * SPOKES + k]
+            let c = dots[(ring + 1) * SPOKES + next]
+            let e = dots[ring * SPOKES + next]
+            out.push(ui.engine.tri_inst(reach + a.0, reach + a.1, reach + b.0, reach + b.1, reach + c.0, reach + c.1, a.2, b.2, c.2, 1.0, ui.engine.NO_CLIP, sharp))
+            if ring > 0 { out.push(ui.engine.tri_inst(reach + a.0, reach + a.1, reach + c.0, reach + c.1, reach + e.0, reach + e.1, a.2, c.2, e.2, 1.0, ui.engine.NO_CLIP, sharp)) }
+        }
+    }
+    curves(mut out, t, d, metres)
+    move out
+}
+
+/// Height curves inside the rim, traced from places that stay put while the skier moves.
+fn curves(mut out: Vec<ui.engine.TriInst>, t: freeski.terrain.Terrain, d: Disc, metres: f32) {
+    let x0 = std.f32.floor((d.x - metres) / CURVE_CELL) * CURVE_CELL
+    let y0 = std.f32.floor((d.y - metres) / CURVE_CELL) * CURVE_CELL
+    let side = (metres * 2.0 / CURVE_CELL).to_u64() + 3
+    let heights: Vec<f32> = Vec.with_capacity(side * side)
+    for j in 0..side {
+        for i in 0..side { heights.push(t.ground(x0 + i.to_f32() * CURVE_CELL, y0 + j.to_f32() * CURVE_CELL)) }
+    }
+    for p in freeski.contour.trace(freeski.contour.Grid { wide: side, deep: side, heights: move heights }) {
+        let a = d.to(x0 + p.ax * CURVE_CELL, y0 + p.ay * CURVE_CELL)
+        let b = d.to(x0 + p.bx * CURVE_CELL, y0 + p.by * CURVE_CELL)
+        let .Some((q, r)) = inside_circle(a, b, d.reach - 3.0) else { continue }
+        freeski.contour.line(mut out, (d.reach + q.0, d.reach + q.1), (d.reach + r.0, d.reach + r.1), if p.bold { 1.6 } else { 0.9 }, freeski.contour.ink(p.bold))
+    }
+}
+
+fn stroke(mut c: ui.canvas.Ctx, d: Disc, a: (f32, f32), b: (f32, f32), width: f32, ink: ui.Color) {
+    let .Some((p, q)) = inside_circle(d.to(a.0, a.1), d.to(b.0, b.1), d.reach - 3.0 - width * 0.5) else { return }
+    let style = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(d.reach + p.0, d.reach + p.1), ui.canvas.Pt.new(d.reach + q.0, d.reach + q.1), style)
+}
+
+/// Jumps as orange bars across the run and rails as pale lines along it.
+pub fn paint_park(mut c: ui.canvas.Ctx, t: freeski.terrain.Terrain, r: freeski.ride.Ride, reach: f32, metres: f32) {
+    let d = Disc.of(r, reach, metres)
+    for f in t.park {
+        let rail = f.kind.is_rail()
+        let (ex, ey) = if rail { (f.east * f.long * 0.5, f.north * f.long * 0.5) } else { (f.north * 7.0, -f.east * 7.0) }
+        let ink = ui.Color.from_rgb(if rail { 0xffffff } else { 0xff7a1a }, 1.0)
+        stroke(mut c, d, (f.x - ex, f.y - ey), (f.x + ex, f.y + ey), if rail { 2.2 } else { 4.0 }, ink)
+    }
+}
+
+/// Pistes, lifts, the rim, north and the skier's arrow.
+pub fn paint(mut c: ui.canvas.Ctx, r: freeski.ride.Ride, reach: f32, metres: f32) {
+    let d = Disc.of(r, reach, metres)
+    let thick = std.f32.clamp(30.0 * d.scale, 2.6, 9.0)
+    for run in freeski.data.RUNS {
+        let last = run.first + run.count - 1
+        let from = freeski.data.RUN_POINTS[run.first]
+        for i in run.first + 1..=last {
+            let to = freeski.data.RUN_POINTS[i]
+            if i < last && std.f32.hypot(to.0 - from.0, to.1 - from.1) * d.scale < 4.0 { continue }
+            stroke(mut c, d, from, to, thick, grade_ink(run.grade))
+            from = to
+        }
+    }
+    for lift in freeski.data.LIFTS {
+        stroke(mut c, d, freeski.data.LIFT_POINTS[lift.first], freeski.data.LIFT_POINTS[lift.first + 1], 1.8, ui.Color.from_rgb(0x4b2f7a, 1.0))
+    }
+    let middle = ui.canvas.Pt.new(reach, reach)
+    c.arc(middle, reach - 2.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 4.0, ink: ui.Color.from_rgb(0x0d1b2e, 1.0) })
+}
+
+/// Where north lies on the rim, from the top-left corner of the map.
+pub fn north(r: freeski.ride.Ride, reach: f32) -> (f32, f32) {
+    let (s, c) = std.f32.sin_cos(r.heading)
+    (reach - s * (reach - 10.0), reach - c * (reach - 10.0))
+}
+
+/// The skier's arrow and the north mark, above the rest of the map.
+pub fn paint_marks(mut c: ui.canvas.Ctx, r: freeski.ride.Ride, reach: f32) {
+    let white = ui.Color.from_rgb(0xffffff, 1.0)
+    let (nx, ny) = north(r, reach)
+    c.arc(ui.canvas.Pt.new(nx, ny), 5.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 10.0, ink: ui.Color.from_rgb(0x0d1b2e, 1.0) })
+    let pen = ui.canvas.StrokeStyle { width: 1.8, ink: white, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(nx - 3.0, ny + 4.0), ui.canvas.Pt.new(nx - 3.0, ny - 4.0), pen)
+    c.line(ui.canvas.Pt.new(nx - 3.0, ny - 4.0), ui.canvas.Pt.new(nx + 3.0, ny + 4.0), pen)
+    c.line(ui.canvas.Pt.new(nx + 3.0, ny + 4.0), ui.canvas.Pt.new(nx + 3.0, ny - 4.0), pen)
+    let arrow = arrow_shape(reach, 13.0)
+    c.tri_solid(arrow.0, arrow.1, arrow.2, white, 0)
+    c.tri_solid(arrow.0, arrow.2, arrow.3, white, 0)
+    let inner = arrow_shape(reach, 9.0)
+    let ink = ui.Color.from_rgb(0xff7a1a, 1.0)
+    c.tri_solid(inner.0, inner.1, inner.2, ink, 0)
+    c.tri_solid(inner.0, inner.2, inner.3, ink, 0)
+}
+
+fn arrow_shape(reach: f32, s: f32) -> (ui.canvas.Pt, ui.canvas.Pt, ui.canvas.Pt, ui.canvas.Pt) {
+    (ui.canvas.Pt.new(reach, reach - s), ui.canvas.Pt.new(reach + s * 0.72, reach + s * 0.8), ui.canvas.Pt.new(reach, reach + s * 0.35), ui.canvas.Pt.new(reach - s * 0.72, reach + s * 0.8))
+}
+
+/// The named piste under or beside a point.
+pub fn piste_at(x: f32, y: f32) -> Option<(str, freeski.data.Grade)> {
+    let best: f32 = 32.0
+    let found: Option<(str, freeski.data.Grade)> = .None
+    for run in freeski.data.RUNS {
+        if run.name.is_empty() { continue }
+        for i in run.first + 1..run.first + run.count {
+            let (ax, ay) = freeski.data.RUN_POINTS[i - 1]
+            let (bx, by) = freeski.data.RUN_POINTS[i]
+            let away = freeski.terrain.segment_distance(x, y, ax, ay, bx, by)
+            if away < best { best = away; found = .Some((run.name.clone(), run.grade)) }
+        }
+    }
+    move found
+}
+
+test "the map keeps travel pointing up" {
+    let t = freeski.terrain.load()
+    let r = freeski.ride.Ride.new(t, 1800.0, 1800.0, 0.8)
+    let d = Disc.of(r, 90.0, 200.0)
+    let ahead = freeski.space.compass(0.8).times(100.0)
+    let (x, y) = d.to(1800.0 + ahead.x, 1800.0 + ahead.y)
+    assert std.f32.abs(x) < 0.01 && std.f32.abs(y + 45.0) < 0.01
+    let (bx, by) = d.from(x, y)
+    assert std.f32.abs(bx - 1800.0 - ahead.x) < 0.01 && std.f32.abs(by - 1800.0 - ahead.y) < 0.01
+}
+
+test "a crowded map fits in one canvas" {
+    let t = freeski.terrain.load()
+    let r = freeski.ride.Ride.new(t, 1800.0, 1800.0, 0.8)
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 192.0, 192.0), 0)
+    paint(mut c, r, 96.0, 1300.0)
+    assert c.dropped() == 0
+}
+
+test "lines are cut at the rim" {
+    let .Some((a, b)) = inside_circle((-20.0, 0.0), (20.0, 0.0), 10.0) else { assert false; return }
+    assert std.f32.abs(a.0 + 10.0) < 0.001 && std.f32.abs(b.0 - 10.0) < 0.001
+    assert inside_circle((-20.0, 11.0), (20.0, 11.0), 10.0) is .None
+}

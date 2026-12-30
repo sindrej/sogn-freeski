@@ -1,0 +1,198 @@
+/// The window: the mountain with the skier, the ride display and the menu.
+namespace freeski
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+fn pedal(key: ui.KeyIn) -> Option<Pedal> {
+    match key {
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        .Up => .Some(.Tuck)
+        .Down => .Some(.Brake)
+        .Space => .Some(.Jump)
+        .Char { ch } if ch == 'a' || ch == 'A' => .Some(.Grab(.Safety))
+        .Char { ch } if ch == 's' || ch == 'S' => .Some(.Grab(.Mute))
+        .Char { ch } if ch == 'd' || ch == 'D' => .Some(.Grab(.Tail))
+        .Char { ch } if ch == 'f' || ch == 'F' => .Some(.Grab(.Japan))
+        _ => .None
+    }
+}
+
+/// Typed letters arrive as text when pressed and as keys when released.
+fn letter(text: str) -> Option<Pedal> {
+    if text.len() == 1 { pedal(.Char { ch: text.byte(0).to_u32() }) } else { .None }
+}
+
+fn react(e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Text { text } => if letter(text) is .Some(p) { .Send(.Hold { pedal: p, down: true }) } else { .Pass }
+        .Key { key, repeat } => {
+            let .Some(p) = pedal(key) else { return .Pass }
+            if repeat { .Take } else { .Send(.Hold { pedal: p, down: true }) }
+        }
+        .KeyUp { key } => {
+            let .Some(p) = pedal(key) else { return .Pass }
+            .Send(.Hold { pedal: p, down: false })
+        }
+        .Blur => .Send(.ReleaseAll)
+        _ => .Pass
+    }
+}
+
+/// Every triangle of the frame, from far to near.
+pub fn frame(g: Game, w: f32, h: f32) -> Vec<ui.engine.TriInst> {
+    let m = freeski.mesh.Mesh.new(g.camera(w, h))
+    freeski.sky.paint(mut m)
+    freeski.scene.paint_snow(mut m, g.mountain, g.scenery)
+    freeski.scene.paint_detail(mut m, g.mountain, g.scenery)
+    freeski.track.paint(mut m, g.mountain)
+    freeski.forest.paint(mut m, g.mountain, g.scenery)
+    freeski.world.paint(mut m, g.mountain, g.scenery, g.ride.time)
+    freeski.trail.paint(mut m, g.mountain, g.trail, g.ride)
+    freeski.park.paint(mut m, g.mountain)
+    if !(g.screen is .Wardrobe) { freeski.figure.paint(mut m, g.ride, g.mountain.normal(g.ride.pos.x, g.ride.pos.y), g.outfit) }
+    m.sorted()
+}
+
+pub fn draw(g: Game, mut v: ui.View<Msg>) {
+    let (w, h) = (v.width(), v.height())
+    v.stack("root", ui.Box { h: .Fill }) { mut v =>
+        v.on_click(.Ignore)
+        v.key(.Enter, ui.Mods {}, .Continue)
+        v.key(.Escape, ui.Mods {}, .Menu)
+        v.key(.Char { ch: 'r' }, ui.Mods {}, .Restart)
+        v.key(.Char { ch: 'R' }, ui.Mods {}, .Restart)
+        v.key(.Char { ch: 'm' }, ui.Mods {}, .ToggleMap)
+        v.key(.Char { ch: 'M' }, ui.Mods {}, .ToggleMap)
+        if g.screen is .Map { atlas(g, mut v, w, h) } else { slope(g, mut v, w, h) }
+    }
+    v.on_input { move e => if g.screen is .Map { point(e) } else { react(e) } }
+}
+
+/// The mountain with whatever lies over it.
+fn slope(g: Game, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let size = ui.Size { w, h }
+    v.canvas("sky", size) { mut c, _ =>
+        let (a, b) = (ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(w, 0.0))
+        let (d, e) = (ui.canvas.Pt.new(0.0, h), ui.canvas.Pt.new(w, h))
+        c.tri(a, b, e, rgb(0x2f7fc4), rgb(0x2f7fc4), freeski.scene.haze(), ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA)
+        c.tri(a, e, d, rgb(0x2f7fc4), freeski.scene.haze(), freeski.scene.haze(), ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA)
+    }
+    v.stack("world", ui.Box { h: .Fill }) { mut v =>
+        let tris = frame(g, w, h)
+        v.tris(tris)
+    }
+    match g.screen {
+        .Menu => menu(g, mut v)
+        .Wardrobe => wardrobe(g, mut v)
+        .Ride => hud(g, mut v)
+        .Map => {}
+    }
+}
+
+fn font(mut v: ui.View<Msg>, pts: f32, ink: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(pts, ui.FACE_SEMIBOLD), color: .Some(ink) })
+}
+
+fn chip(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0d1b2e, 0.72)), radius: 12.0, pad: ui.Insets.all(12.0) })
+}
+
+const MAP_REACH: f32 = 96.0
+
+fn minimap(g: Game, mut v: ui.View<Msg>) {
+    let label = font(mut v, 15.0, rgb(0xffffff))
+    let box = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0d1b2e, 0.78)), radius: 9.0, pad: ui.Insets.xy(10.0, 6.0) })
+    let side = MAP_REACH * 2.0
+    let metres = freeski.map.span(g.ride.speed())
+    v.col("minimap", ui.Box { w: .Fixed(side), gap: 8.0, align: .Center }) { mut v =>
+        v.stack("disc", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+            v.stack("relief", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+                let tris = freeski.map.relief(g.mountain, g.ride, MAP_REACH, metres)
+                v.tris(tris)
+            }
+            v.canvas("lines", ui.Size { w: side, h: side }) { mut c, _ => freeski.map.paint(mut c, g.ride, MAP_REACH, metres) }
+            v.canvas("park", ui.Size { w: side, h: side }) { mut c, _ => freeski.map.paint_park(mut c, g.mountain, g.ride, MAP_REACH, metres) }
+            v.canvas("marks", ui.Size { w: side, h: side }) { mut c, _ => freeski.map.paint_marks(mut c, g.ride, MAP_REACH) }
+        }
+        v.row("place", ui.Box { w: .Hug, style: box }) { mut v =>
+            v.text("piste", if freeski.map.piste_at(g.ride.pos.x, g.ride.pos.y) is .Some((name, _)) { name } else { "Laussnø" }, label)
+        }
+    }
+}
+
+fn hud(g: Game, mut v: ui.View<Msg>) {
+    let white = font(mut v, 18.0, rgb(0xffffff))
+    let fast = font(mut v, 34.0, rgb(0xffffff))
+    let gold = font(mut v, 30.0, rgb(0xffd23f))
+    let pad = v.style(ui.Style { pad: ui.Insets { top: 40.0, left: 20.0, bottom: 20.0, right: 20.0 } })
+    let box = chip(mut v)
+    v.col("hud", ui.Box { h: .Fill, style: pad, align: .Center }) { mut v =>
+        v.row("top", ui.Box {}) { mut v =>
+            v.space()
+            v.col("right", ui.Box { w: .Hug, style: box, align: .End }) { mut v =>
+                v.text("score", "${g.ride.score} poeng", white)
+                if g.ride.chain.links > 1 {
+                    let q = g.ride.chain.quarters()
+                    v.text("combo", "Kombo ×${q / 4},${if q % 4 == 0 { "0" } else if q % 4 == 1 { "25" } else if q % 4 == 2 { "5" } else { "75" }}", white)
+                }
+            }
+        }
+        if g.finished {
+            v.col("done", ui.Box { w: .Hug, style: box, align: .Center }) { mut v =>
+                v.text("title", "Nede! ${g.ride.score} poeng", gold)
+                v.text("hint", "Enter: køyr om att   ·   Esc: meny", white)
+            }
+        } else if g.ride.trick.age < 2.2 {
+            v.text("trick", if g.ride.trick.points > 0 { "${g.ride.trick.name}  +${g.ride.trick.points}" } else { g.ride.trick.name.clone() }, gold)
+        }
+        v.space()
+        if !g.finished && !g.ride.airborne && g.ride.crash_left <= 0.0 && g.ride.time > 1.5 && g.ride.speed() < 1.5 {
+            v.row("push", ui.Box { w: .Hug, style: box }) { mut v => v.text("push_hint", "Hald ↑ for å stake deg i gang", white) }
+        }
+        v.row("bottom", ui.Box { align: .End }) { mut v =>
+            minimap(g, mut v)
+            v.space()
+            v.col("ride", ui.Box { w: .Hug, style: box, align: .End }) { mut v =>
+                v.text("speed", "${(g.ride.speed() * 3.6).to_u64()} km/t", fast)
+                v.text("height", "${g.ride.pos.z.to_u64()} moh", white)
+            }
+        }
+    }
+}
+
+fn menu(g: Game, mut v: ui.View<Msg>) {
+    let title = font(mut v, 46.0, rgb(0xffffff))
+    let body = font(mut v, 15.0, rgb(0xc9d6ea))
+    let card = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0d1b2e, 0.86)), radius: 16.0, pad: ui.Insets.all(26.0) })
+    v.col("menu", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(680.0), gap: 10.0, style: card }) { mut v =>
+            v.text("title", "Sogn Freeski", title)
+            v.text("goal", "Vel kvar du vil starte, og køyr ned til botnstasjonen.", body)
+            for row in 0..(DROPS.len() + 1) / 2 {
+                v.row("drops$row", ui.Box { gap: 12.0 }) { mut v =>
+                    for i in row * 2..std.num.min<u64>(row * 2 + 2, DROPS.len()) { drop_button(g, mut v, i) }
+                }
+            }
+            let dress = v.style(ui.Style { bg: .Some(rgb(0xd9822b)), hover_bg: .Some(rgb(0xef9a45)), color: .Some(rgb(0xffffff)), font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center), radius: 10.0, pad: ui.Insets.all(11.0) })
+            v.button_box("map", "Vel startpunkt på kartet", .Fill, .Hug, dress, .ToggleMap)
+            v.button_box("wardrobe", "Garderobe", .Fill, .Hug, dress, .OpenWardrobe)
+            v.text("keys1", "← → sving / spinn   ↑ hukesitt   ↓ brems   Mellomrom hopp   A S D F grabs", body)
+            v.text("keys2", "Flipp: hald ↓ (bakflip) eller ↑ (frontflip) når du hoppar, eller trykk i lufta", body)
+            v.text("keys3", "M stort kart   R på nytt   Esc meny / avslutt", body)
+            v.text("credit", "Kart: © Kartverket (CC BY 4.0), © OpenStreetMap-bidragsytarar (ODbL)", body)
+        }
+    }
+}
+
+fn drop_button(g: Game, mut v: ui.View<Msg>, i: u64) {
+    let look = v.style(ui.Style {
+        bg: .Some(rgb(if i == g.drop { 0x1f7a8c } else { 0x22395a }))
+        hover_bg: .Some(rgb(0x2a93a8))
+        color: .Some(rgb(0xffffff))
+        font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center)
+        radius: 10.0
+        pad: ui.Insets.all(11.0)
+    })
+    v.button_box("drop$i", DROPS[i].clone(), .Fill, .Hug, look, .Start(i))
+}

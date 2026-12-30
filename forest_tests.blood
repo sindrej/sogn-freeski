@@ -1,0 +1,45 @@
+namespace freeski.forest
+
+/// The tree alone, seen from `away` metres to its south.
+fn portrait(birch: bool, shade: f32, away: f32, crowd: f32) -> Vec<ui.engine.TriInst> {
+    let cam = freeski.mesh.Camera.look(freeski.space.v3(0.0, -away, 2.2), freeski.space.v3(0.0, 0.0, 2.0), 1200.0, 750.0)
+    let m = freeski.mesh.Mesh.new(cam)
+    let tree = freeski.scenery.Tree { foot: freeski.space.v3(0.0, 0.0, 0.0), tall: 4.0, shade, birch }
+    if birch { paint_birch(mut m, tree, away, crowd) } else { paint_spruce(mut m, tree, away, crowd) }
+    m.sorted()
+}
+
+/// Paint laid down over all triangles, relative to the size of the tree on screen.
+fn paint_laid(tris: [ui.engine.TriInst], away: f32) -> f32 {
+    let sum: f32 = 0.0
+    for t in tris {
+        let (a, b, c) = (t.a.to_array(), t.b.to_array(), t.c.to_array())
+        let area = std.f32.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * 0.5
+        sum += area * (t.ink_a.to_array()[3].to_f32() + t.ink_b.to_array()[3].to_f32() + t.ink_c.to_array()[3].to_f32()) / 3.0
+    }
+    sum * away * away / 1000000.0
+}
+
+test "no part of a tree appears or vanishes at once as the camera nears" {
+    for (birch, crowd) in [(false, 0.0f32), (false, 1.0), (true, 0.0), (true, 1.0)] {
+        for shade in [0.13f32, 0.52, 0.87] {
+            let last = paint_laid(portrait(birch, shade, 5.0, crowd), 5.0)
+            for k in 1..7000u64 {
+                let away = 5.0 + k.to_f32() * 0.1
+                let now = paint_laid(portrait(birch, shade, away, crowd), away)
+                assert std.f32.abs(now - last) < 0.04 * std.f32.max(last, 0.12)
+                last = now
+            }
+        }
+    }
+}
+
+test "a tree looks the same every time it is drawn" {
+    for birch in [false, true] {
+        for away in [8.0f32, 35.0, 110.0, 400.0] {
+            let (one, two) = (portrait(birch, 0.4, away, 0.5), portrait(birch, 0.4, away, 0.5))
+            assert one.len() > 0 && one.len() == two.len()
+            assert paint_laid(one, away) == paint_laid(two, away)
+        }
+    }
+}

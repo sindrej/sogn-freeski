@@ -1,0 +1,598 @@
+/// The skier's movement: gliding, carving, jumping, spinning and landing.
+namespace freeski.ride
+
+pub const DT: f32 = 0.0083333
+const GRAVITY: f32 = 9.81
+/// Speed the legs add in a jump from the flat; it lifts the skier half a metre.
+const POP: f32 = 3.1
+/// Share of a jump's speed that adds to what a kicker already throws.
+const LIP_POP: f32 = 0.4
+const CRASH_TIME: f32 = 1.7
+/// Speeds square into the snow that end in a crash, land badly, and crash on rock.
+const HARD_LANDING: f32 = 8.5
+const ROUGH_LANDING: f32 = 6.5
+const ROCK_LANDING: f32 = 4.5
+/// How much harder a landing loose snow forgives than a groomed piste.
+const POWDER_CUSHION: f32 = 2.5
+/// Metres of drop a slope can lead away under the skis, and the impact each further metre adds.
+const GUIDED_DROP: f32 = 8.0
+const DROP_IMPACT: f32 = 1.5
+const SKATE_SPEED: f32 = 3.6
+/// Air drag per metre, half of density times area over mass, for a standing and a tucked skier in loose clothes.
+const DRAG_UPRIGHT: f32 = 0.007
+const DRAG_TUCKED: f32 = 0.0041
+/// Drag per metre from pushing deep snow aside.
+const PLOUGH: f32 = 0.004
+const SNOW_FRICTION: f32 = 0.045
+const LOOSE_FRICTION: f32 = 0.06
+const ROCK_FRICTION: f32 = 0.4
+const BRAKE_FRICTION: f32 = 0.7
+/// Fastest the skis swing round, in radians a second.
+const TURN_RATE: f32 = 2.4
+/// Sideways pull of a full turn on a piste, and what loose snow takes away, in g.
+const TURN_PULL: f32 = 1.4
+const LOOSE_PULL: f32 = 0.25
+/// Sideways force the edges can hold, as a share of the weight on them.
+const EDGE_HOLD: f32 = 1.9
+/// How far the legs follow snow that drops away, in metres, and what loose snow adds.
+const LEGS: f32 = 0.25
+const LOOSE_LEGS: f32 = 0.15
+/// Angle of the skis across the direction of travel in a full brake.
+const BRAKE_ANGLE: f32 = 1.3
+/// Deepest crouch a landing leads to, short of a tuck.
+const DEEPEST_DIP: f32 = 0.75
+const SPIN_RATE: f32 = 7.4
+/// Most flip rate a take-off gives a body neither open nor tucked, in radians a second.
+const FLIP_MOMENTUM: f32 = 5.4
+/// Flip rate relative to that when stretched out, and when tucked.
+const OPEN: f32 = 0.55
+const TIGHT: f32 = 1.3
+/// Shortest air in which a skier throws a flip from the take-off.
+const FLIP_AIR: f32 = 0.85
+/// Shortest air left in which an arrow pressed in the air starts a flip; more than a jump from the flat gives on any skis.
+const PRESS_AIR: f32 = 0.82
+/// Longest look ahead for the landing, in seconds.
+const FORESIGHT: f32 = 3.2
+
+@derive(Copy, Eq, Show)
+pub enum Grab { None, Safety, Mute, Tail, Japan }
+
+@derive(Copy)
+pub struct Controls {
+    pub left: bool = false
+    pub right: bool = false
+    pub tuck: bool = false
+    pub brake: bool = false
+    pub jump: bool = false
+    pub grab: Grab = .None
+}
+
+/// How a pair of skis rides; 1 is neutral.
+@derive(Copy, Eq, Show)
+pub struct Gear { pub glide: f32 = 1.0, pub turn: f32 = 1.0, pub pop: f32 = 1.0, pub powder: f32 = 1.0 }
+
+pub struct Trick { pub name: str = "", pub points: u64 = 0, pub age: f32 = 100.0 }
+
+pub struct Ride {
+    pub pos: freeski.space.V3
+    pub vel: freeski.space.V3 = freeski.space.V3 {}
+    /// Direction of travel; the body faces the other way when `switched`.
+    pub heading: f32 = 0.0
+    pub switched: bool = false
+    pub airborne: bool = false
+    pub air_time: f32 = 0.0
+    /// Rotation gathered in this jump, in radians. After a held landing, what was left to the nearest
+    /// upright position, fading out while riding.
+    pub spin: f32 = 0.0
+    pub flip: f32 = 0.0
+    pub grab: Grab = .None
+    pub grab_time: f32 = 0.0
+    pub best_grab: Grab = .None
+    pub lean: f32 = 0.0
+    pub crouch: f32 = 0.0
+    /// How far the skis are turned across the direction of travel in a hard brake, in radians, positive
+    /// to the right. `heading` stays the direction of travel.
+    pub skid: f32 = 0.0
+    pub crash_left: f32 = 0.0
+    pub time: f32 = 0.0
+    pub score: u64 = 0
+    pub trick: Trick = Trick {}
+    pub chain: freeski.tricks.Chain = freeski.tricks.Chain {}
+    /// Sliding along the rail `rail` in `Terrain.park`.
+    pub grinding: bool = false
+    pub rail: u64 = 0
+    rail_at: f32 = 0.0
+    slid: f32 = 0.0
+    pub spin_rate: f32 = 0.0
+    pub flip_rate: f32 = 0.0
+    from_switch: bool = false
+    /// Height above sea level at the take-off.
+    left_at: f32 = 0.0
+    /// Flip rate the body would have neither open nor tucked; only the arrows and the landing change it.
+    momentum: f32 = 0.0
+    /// Arrows that must be let go before they turn the skier in the air.
+    stale_tuck: bool = false
+    stale_brake: bool = false
+    stale_turn: bool = false
+    /// A jump pressed on a run-up waits for the lip.
+    primed: bool = false
+    /// The body's own flight over snow that drops away, and how far the legs have stretched after it.
+    body: freeski.space.V3 = freeski.space.V3 {}
+    stretch: f32 = 0.0
+    /// How deep the legs give after a landing.
+    dip: f32 = 0.0
+    /// Time left without tree collisions, after getting up.
+    grace: f32 = 0.0
+    jump_held: bool = false
+}
+
+pub fn Ride.new(t: freeski.terrain.Terrain, x: f32, y: f32, heading: f32) -> Ride {
+    let n = t.normal(x, y)
+    let flat = freeski.space.compass(heading)
+    Ride { pos: t.at(x, y), heading, vel: flat.sub(n.times(flat.dot(n))).unit().times(3.0) }
+}
+
+pub fn Ride.speed(r: Ride) -> f32 { r.vel.length() }
+
+pub fn Ride.facing(r: Ride) -> f32 { r.heading + r.spin + if r.switched { std.f32.PI } else { 0.0 } }
+
+pub fn Ride.step(mut r: Ride, t: freeski.terrain.Terrain, c: Controls, gear: Gear) {
+    r.time += DT
+    r.trick.age += DT
+    r.grace = std.f32.max(r.grace - DT, 0.0)
+    let jump = c.jump && !r.jump_held
+    r.jump_held = c.jump
+    if r.crash_left > 0.0 { r.tumble(t); return }
+    if !r.airborne && !r.grinding { r.chain.wait(DT) }
+    if r.grinding { r.grind(t, c, gear, jump) } else if r.airborne { r.fly(t, c, jump) } else { r.glide(t, c, gear, jump) }
+    if !freeski.terrain.inside(r.pos.x, r.pos.y) { r.crash() }
+    if r.grace <= 0.0 && r.pos.z - t.height(r.pos.x, r.pos.y) < 4.0 && hits_tree(t, r.pos) { r.crash() }
+}
+
+fn hits_tree(t: freeski.terrain.Terrain, at: freeski.space.V3) -> bool {
+    let (i, j) = (freeski.terrain.tree_cell(at.x), freeski.terrain.tree_cell(at.y))
+    if t.tree(i, j) is .Some(tree) { std.f32.hypot(tree.foot.x - at.x, tree.foot.y - at.y) < 0.7 } else { false }
+}
+
+fn Ride.crash(mut r: Ride) {
+    if r.crash_left > 0.0 { return }
+    r.crash_left = CRASH_TIME
+    r.grinding = false
+    r.chain.stop()
+    r.trick = Trick { name: "Au!", points: 0, age: 0.0 }
+}
+
+fn Ride.tumble(mut r: Ride, t: freeski.terrain.Terrain) {
+    r.crash_left -= DT
+    r.vel = r.vel.times(1.0 - 2.2 * DT)
+    let (x, y) = (r.pos.x + r.vel.x * DT, r.pos.y + r.vel.y * DT)
+    if freeski.terrain.inside(x, y) { r.pos.x = x; r.pos.y = y }
+    r.pos.z = std.f32.max(r.pos.z - 6.0 * DT, t.height(r.pos.x, r.pos.y))
+    if r.crash_left <= 0.0 {
+        let n = t.normal(r.pos.x, r.pos.y)
+        r.heading = std.f32.atan2(n.x, n.y)
+        if !freeski.terrain.inside(r.pos.x, r.pos.y) {
+            let middle = freeski.space.v3(freeski.data.WIDE.to_f32(), freeski.data.DEEP.to_f32(), 0.0).times(freeski.data.CELL * 0.5)
+            r.heading = std.f32.atan2(middle.x - r.pos.x, middle.y - r.pos.y)
+            r.pos = r.pos.add(freeski.space.compass(r.heading).times(25.0))
+        }
+        r.grace = 1.5
+        r.vel = freeski.space.compass(r.heading).times(2.0)
+        r.pos.z = t.height(r.pos.x, r.pos.y)
+        r.crash_left = 0.0
+        r.airborne = false
+        r.switched = false
+        r.settle()
+    }
+}
+
+fn Ride.settle(mut r: Ride) {
+    r.spin = 0.0
+    r.flip = 0.0
+    r.air_time = 0.0
+    r.grab = .None
+    r.grab_time = 0.0
+    r.best_grab = .None
+    r.spin_rate = 0.0
+    r.flip_rate = 0.0
+    r.momentum = 0.0
+    r.primed = false
+    r.stretch = 0.0
+    r.body = r.vel
+}
+
+fn turning(c: Controls) -> f32 { (if c.right { 1.0 } else { 0.0 }) - (if c.left { 1.0 } else { 0.0 }) }
+
+/// Drag per metre through the air.
+fn air_drag(low: bool) -> f32 { if low { DRAG_TUCKED } else { DRAG_UPRIGHT } }
+
+/// How fast the skis swing round at a speed: freely when slow, and by a steady sideways pull when fast.
+fn swing(speed: f32, groomed: f32, gear: Gear) -> f32 {
+    let pull = (TURN_PULL - LOOSE_PULL * (1.0 - groomed)) * GRAVITY
+    let ratio = TURN_RATE * speed / pull
+    TURN_RATE * gear.turn / (1.0 + ratio * ratio).sqrt()
+}
+
+fn Ride.glide(mut r: Ride, t: freeski.terrain.Terrain, c: Controls, gear: Gear, jump: bool) {
+    let n = t.normal(r.pos.x, r.pos.y)
+    let groomed = t.groom_at(r.pos.x, r.pos.y)
+    let ramp = on_ramp(t, r.pos)
+    r.primed = ramp && (r.primed || jump)
+    let braking = c.brake && !r.primed
+    // Hollows press the skis into the snow and crests lift them off it.
+    let into = r.vel.dot(n)
+    let load = std.f32.max(GRAVITY * n.z - into / DT, 0.0)
+    r.vel = r.vel.sub(n.times(into))
+    let turn = turning(c)
+    r.heading = freeski.space.wrap(r.heading + turn * swing(r.speed(), groomed, gear) * DT)
+    let ease = 8.0 * DT
+    r.lean += (turn * std.f32.min(r.speed() / 16.0, 1.0) - r.lean) * ease
+    let pressed = std.f32.clamp((load / GRAVITY - 1.0) * 0.25, 0.0, 0.4)
+    let stance: f32 = if c.tuck { 1.0 } else if braking { 0.5 } else { 0.15 }
+    let low = std.f32.max(stance, std.f32.min(stance + pressed, DEEPEST_DIP))
+    r.crouch += if r.dip > r.crouch { (r.dip - r.crouch) * 20.0 * DT } else { (low - r.crouch) * ease }
+    r.dip = std.f32.max(r.dip - 2.0 * DT, 0.0)
+    r.straighten()
+    r.set_skid(turn, braking)
+    let flat = freeski.space.compass(r.heading)
+    let ahead = flat.sub(n.times(flat.dot(n))).unit()
+    let pull = freeski.space.v3(0.0, 0.0, -GRAVITY)
+    r.vel = r.vel.add(pull.sub(n.times(pull.dot(n))).times(DT))
+    let along = r.vel.dot(ahead)
+    let side = r.vel.sub(ahead.times(along))
+    let slip = side.length()
+    let bite = 1.0 - std.f32.exp(-(7.0 + 4.0 * groomed) * gear.turn * DT)
+    let held = std.f32.min(slip * bite, EDGE_HOLD * gear.turn * load * DT)
+    r.vel = ahead.times(std.f32.max(along, 0.0)).add(side.unit().times(slip - held))
+    let deep = (1.0 - groomed) / gear.powder
+    let rub = (SNOW_FRICTION + LOOSE_FRICTION * deep + ROCK_FRICTION * t.rock_at(r.pos.x, r.pos.y)) / gear.glide + BRAKE_FRICTION * std.f32.abs(std.f32.sin(r.skid))
+    let speed = r.speed()
+    let drag = air_drag(c.tuck) + PLOUGH * deep / gear.glide
+    r.vel = r.vel.unit().times(std.f32.max(speed - (rub * load + drag * speed * speed) * DT, 0.0))
+    if !braking && ahead.z < 0.6 && r.vel.dot(ahead) < SKATE_SPEED + if c.tuck { 1.5 } else { 0.0 } {
+        r.vel = r.vel.add(ahead.times((1.5 + GRAVITY * std.f32.max(ahead.z, 0.0)) * DT))
+    }
+    speed = r.speed()
+    if jump && !(ramp && speed > 5.0) {
+        r.vel = r.vel.add(n.times(POP * gear.pop))
+        r.take_off(t, c, true)
+        return
+    }
+    let (x, y) = (r.pos.x + r.vel.x * DT, r.pos.y + r.vel.y * DT)
+    if speed > 5.0 && lip(t, r.pos.x, r.pos.y, x, y) is .Some(climb) {
+        let top = t.height(x, y)
+        let left = std.f32.max(speed * speed - 2.0 * GRAVITY * (top - r.pos.z), 0.0).sqrt()
+        let flat_speed = std.f32.hypot(r.vel.x, r.vel.y)
+        r.vel = freeski.space.v3(r.vel.x, r.vel.y, flat_speed * climb).unit().times(left)
+        let jumped = r.primed
+        if jumped { r.vel.z += POP * LIP_POP * gear.pop }
+        r.pos = freeski.space.v3(x, y, top)
+        r.take_off(t, c, jumped)
+        return
+    }
+    if r.mount(t, x, y, r.pos.z + 0.7) { return }
+    let ground = t.height(x, y)
+    // The normal is smoothed over the skis' length; the height really lost sets the speed.
+    let missed = r.vel.z * DT - (ground - r.pos.z)
+    if speed > 0.01 { r.vel = r.vel.times(std.f32.max(1.0 + 2.0 * GRAVITY * missed / (speed * speed), 0.0).sqrt()) }
+    r.pos = freeski.space.v3(x, y, ground)
+    if !ramp && speed > 5.0 && r.left_behind(n, LEGS + LOOSE_LEGS * (1.0 - groomed)) {
+        r.vel = r.body.unit().times(std.f32.min(r.body.length(), r.speed()))
+        r.take_off(t, c, false)
+        r.stale_turn = turn != 0.0
+    }
+}
+
+/// Fades out what rotation was left at the landing.
+fn Ride.straighten(mut r: Ride) {
+    r.flip *= 1.0 - 14.0 * DT
+    r.spin *= 1.0 - 14.0 * DT
+    if std.f32.abs(r.flip) < 0.002 { r.flip = 0.0 }
+    if std.f32.abs(r.spin) < 0.002 { r.spin = 0.0 }
+}
+
+/// Throws the skis across the travel to brake, toward the turn if there is one, and back again.
+fn Ride.set_skid(mut r: Ride, turn: f32, braking: bool) {
+    let side: f32 = if std.f32.abs(r.skid) > 0.1 { r.skid } else if turn != 0.0 { turn } else { r.lean }
+    let across: f32 = if !braking { 0.0 } else if side < 0.0 { -BRAKE_ANGLE } else { BRAKE_ANGLE }
+    r.skid += (across - r.skid) * 9.0 * DT
+}
+
+/// Lets the body fly on its own while the snow drops away under the skis; true when the legs reach no further.
+fn Ride.left_behind(mut r: Ride, n: freeski.space.V3, legs: f32) -> bool {
+    r.body.z -= GRAVITY * DT
+    let off = r.body.sub(r.vel).dot(n)
+    if r.stretch <= 0.0 && off <= 0.0 {
+        r.body = r.vel
+        r.stretch = 0.0
+        return false
+    }
+    r.stretch += off * DT
+    r.stretch > legs && off > 0.0
+}
+
+fn on_ramp(t: freeski.terrain.Terrain, at: freeski.space.V3) -> bool {
+    let bits = t.marks_at(at.x, at.y)
+    if bits == 0 { return false }
+    for k in 0..t.park.len() {
+        if (bits >> k.to_u32()) & 1 == 0 || t.park[k].kind.is_rail() { continue }
+        let (along, across) = t.park[k].local(at.x, at.y)
+        let s = t.park[k].kind.shape()
+        if along > -s.ramp && along <= 0.0 && std.f32.abs(across) < s.half { return true }
+    }
+    false
+}
+
+/// The slope a skier leaves a lip with, when the step from one point to the next crosses one.
+fn lip(t: freeski.terrain.Terrain, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<f32> {
+    let bits = t.marks_at(x0, y0)
+    if bits == 0 { return .None }
+    for k in 0..t.park.len() {
+        if (bits >> k.to_u32()) & 1 == 0 || t.park[k].kind.is_rail() { continue }
+        let f = t.park[k]
+        let (from, across) = f.local(x0, y0)
+        let (to, _) = f.local(x1, y1)
+        if from > 0.0 || to <= 0.0 || std.f32.abs(across) > f.kind.shape().half { continue }
+        let run = std.f32.max(std.f32.hypot(x1 - x0, y1 - y0), 0.0001)
+        let (bx, by) = (x0 - (x1 - x0) / run * 2.0, y0 - (y1 - y0) / run * 2.0)
+        let hill = (t.ground(x0, y0) - t.ground(bx, by)) / 2.0
+        return .Some(hill + f.kick() * (to - from) / run)
+    }
+    .None
+}
+
+/// Starts a grind when the skier reaches a rail no higher than `reach`.
+fn Ride.mount(mut r: Ride, t: freeski.terrain.Terrain, x: f32, y: f32, reach: f32) -> bool {
+    let bits = t.marks_at(x, y)
+    if bits == 0 { return false }
+    for k in 0..t.park.len() {
+        if (bits >> k.to_u32()) & 1 == 0 || !t.park[k].kind.is_rail() { continue }
+        let f = t.park[k]
+        let (along, across) = f.local(x, y)
+        let onward = r.vel.x * f.east + r.vel.y * f.north
+        let top = f.top(t, along)
+        if along < 0.0 || along > f.long - 0.5 || std.f32.abs(across) > 0.9 || top > reach { continue }
+        if onward < 4.0 || onward < 0.8 * std.f32.hypot(r.vel.x, r.vel.y) { continue }
+        if !r.airborne && along > 1.5 { continue }
+        if r.airborne && off_flip(r) > 0.95 { return false }
+        if r.airborne {
+            r.judge(0.0)
+            r.turn_around()
+        }
+        r.settle()
+        r.airborne = false
+        r.grinding = true
+        r.rail = k
+        r.rail_at = along
+        r.slid = 0.0
+        r.heading = std.f32.atan2(f.east, f.north)
+        let (px, py) = f.point(along, 0.0)
+        r.pos = freeski.space.v3(px, py, top)
+        r.vel = freeski.space.v3(f.east, f.north, 0.0).times(onward)
+        return true
+    }
+    false
+}
+
+/// Slides along a rail; the arrows turn the skis across it.
+fn Ride.grind(mut r: Ride, t: freeski.terrain.Terrain, c: Controls, gear: Gear, jump: bool) {
+    let f = t.park[r.rail]
+    let speed = std.f32.hypot(r.vel.x, r.vel.y)
+    let fall = (f.top(t, f.long) - f.top(t, 0.0)) / f.long
+    speed = std.f32.max(speed - (0.04 + fall) * GRAVITY * DT, 3.0)
+    r.rail_at += speed * DT
+    let across = turning(c) * std.f32.PI * 0.5
+    r.spin += (across - r.spin) * 9.0 * DT
+    r.slid += DT * speed * std.f32.abs(std.f32.sin(r.spin))
+    r.lean *= 1.0 - 8.0 * DT
+    r.skid *= 1.0 - 8.0 * DT
+    r.crouch += (0.55 - r.crouch) * 8.0 * DT
+    let (x, y) = f.point(r.rail_at, 0.0)
+    r.pos = freeski.space.v3(x, y, f.top(t, r.rail_at))
+    r.vel = freeski.space.v3(f.east * speed, f.north * speed, fall * speed)
+    if !jump && r.rail_at < f.long { return }
+    let long = std.f32.min(r.rail_at, f.long)
+    let sideways = r.slid > long * 0.4
+    r.grinding = false
+    let points = (long * 22.0 + r.slid * 25.0).to_u64()
+    r.chain.link()
+    let paid = points * r.chain.quarters() / 4
+    r.score += paid
+    let what = if sideways { "Boardslide" } else if f.kind is .Box { "50-50 på boks" } else { "50-50 på rail" }
+    r.trick = Trick { name: "$what ${long.to_u64()} m", points: paid, age: 0.0 }
+    let turned = r.spin
+    if jump { r.vel.z += POP * gear.pop }
+    r.take_off(t, c, jump)
+    r.spin = turned
+}
+
+/// Leaves the snow. An arrow held while jumping throws a flip if there is air enough for one;
+/// one merely held over an edge does nothing until it is pressed again.
+fn Ride.take_off(mut r: Ride, t: freeski.terrain.Terrain, c: Controls, jumped: bool) {
+    r.airborne = true
+    r.settle()
+    r.dip = 0.0
+    r.from_switch = r.switched
+    r.left_at = r.pos.z
+    r.stale_tuck = c.tuck
+    r.stale_brake = c.brake
+    r.stale_turn = false
+    if jumped && flipping(c) != 0.0 && r.air_left(t) > FLIP_AIR {
+        r.stale_tuck = false
+        r.stale_brake = false
+        r.momentum = flipping(c) * FLIP_MOMENTUM
+    }
+}
+
+/// 1 for a backflip and -1 for a frontflip.
+fn flipping(c: Controls) -> f32 { (if c.brake { 1.0 } else { 0.0 }) - (if c.tuck { 1.0 } else { 0.0 }) }
+
+/// Seconds until the skier meets the snow, looking no further than `FORESIGHT`.
+fn Ride.air_left(r: Ride, t: freeski.terrain.Terrain) -> f32 {
+    let step: f32 = 0.08
+    let above = std.f32.max(r.pos.z - t.height(r.pos.x, r.pos.y), 0.0)
+    let s: f32 = step
+    while s < FORESIGHT {
+        let z = r.pos.z + (r.vel.z - 0.5 * GRAVITY * s) * s
+        let gap = z - t.height(r.pos.x + r.vel.x * s, r.pos.y + r.vel.y * s)
+        if gap <= 0.0 { return s - step * gap / std.f32.min(gap - above, -0.0001) }
+        above = gap
+        s += step
+    }
+    FORESIGHT
+}
+
+/// Flips the body. Its momentum comes from the take-off and early presses; tucking and opening up
+/// time the turn so that it ends upright, and another begins only when there is air for it.
+fn Ride.rotate(mut r: Ride, t: freeski.terrain.Terrain, c: Controls, over: f32) {
+    let push: f32 = if r.air_time < 0.4 { 26.0 } else { 10.0 }
+    r.momentum = std.f32.clamp(r.momentum + over * push * DT, -FLIP_MOMENTUM, FLIP_MOMENTUM)
+    if r.momentum == 0.0 { return }
+    let way: f32 = if r.momentum < 0.0 { -1.0 } else { 1.0 }
+    let most = std.f32.abs(r.momentum) * TIGHT
+    let done = r.flip * way
+    let goal = std.f32.max(std.f32.ceil(done / std.f32.TAU - 0.01), 1.0) * std.f32.TAU
+    let rest = goal - done
+    let left = std.f32.max(r.air_left(t), 0.02)
+    if over == 0.0 && rest > most * left + 1.0 && rest > std.f32.TAU - 1.2 {
+        // Too little was thrown for a whole turn, so the skier straightens up again.
+        r.momentum *= 1.0 - 6.0 * DT
+        r.flip_rate += ((goal - std.f32.TAU - done) * way * 6.0 - r.flip_rate) * 12.0 * DT
+        r.flip += r.flip_rate * DT
+        return
+    }
+    let again = over == way && rest + std.f32.TAU < most * left
+    let loose: f32 = if over == 0.0 && c.grab is .None { OPEN } else { 1.0 }
+    let rate = if again { most } else { std.f32.clamp(rest / left * 1.15, loose * std.f32.abs(r.momentum), most) }
+    if !again { rate = std.f32.min(rate, std.f32.max(rest * 8.0 + 0.4, rest / left)) }
+    if rest < 1.2 && left < 0.35 { rate = std.f32.max(rate, rest * 6.0) }
+    r.flip_rate += (rate * way - r.flip_rate) * 14.0 * DT
+    r.flip += r.flip_rate * DT
+    if !again && goal - r.flip * way < 0.02 {
+        r.flip = goal * way
+        r.flip_rate = 0.0
+        r.momentum = 0.0
+        r.stale_tuck = c.tuck
+        r.stale_brake = c.brake
+    }
+}
+
+/// Turns `angle` toward the nearest whole number of `steps`.
+fn squared(angle: f32, steps: f32, ease: f32) -> f32 {
+    angle + (std.f32.round(angle / steps) * steps - angle) * ease
+}
+
+fn off_flip(r: Ride) -> f32 { std.f32.abs(freeski.space.wrap(r.flip)) }
+
+fn Ride.fly(mut r: Ride, t: freeski.terrain.Terrain, c: Controls, jump: bool) {
+    r.air_time += DT
+    r.vel.z -= GRAVITY * DT
+    let small = c.tuck || !(c.grab is .None)
+    r.vel = r.vel.times(1.0 - air_drag(small) * r.speed() * DT)
+    r.pos = r.pos.add(r.vel.times(DT))
+    r.stale_tuck = r.stale_tuck && c.tuck && !jump
+    r.stale_brake = r.stale_brake && c.brake && !jump
+    r.stale_turn = r.stale_turn && turning(c) != 0.0
+    let turn = if r.stale_turn { 0.0 } else { turning(c) }
+    let over = flipping(Controls { tuck: c.tuck && !r.stale_tuck, brake: c.brake && !r.stale_brake })
+    if over != 0.0 && r.momentum == 0.0 && r.air_left(t) < PRESS_AIR {
+        r.stale_tuck = c.tuck
+        r.stale_brake = c.brake
+        over = 0.0
+    }
+    r.rotate(t, c, over)
+    let tight = if c.grab is .None { 1.0 } else { 1.15 }
+    r.spin_rate += (turn * SPIN_RATE * tight - r.spin_rate) * (if turn == 0.0 { 5.0 } else { 9.0 }) * DT
+    r.spin += r.spin_rate * DT
+    r.grab = c.grab
+    if !(c.grab is .None) { r.grab_time += DT; r.best_grab = c.grab }
+    r.lean *= 1.0 - 4.0 * DT
+    r.skid *= 1.0 - 8.0 * DT
+    let folded = std.f32.clamp(std.f32.abs(r.flip_rate) / (FLIP_MOMENTUM * TIGHT), 0.0, 1.0)
+    r.crouch += ((if c.grab is .None { 0.25 + 0.65 * folded } else { 0.9 }) - r.crouch) * 10.0 * DT
+    let flat_speed = std.f32.hypot(r.vel.x, r.vel.y)
+    if flat_speed > 2.0 {
+        let astray = freeski.space.wrap(std.f32.atan2(r.vel.x, r.vel.y) - r.heading)
+        r.heading += astray * 3.0 * DT
+    }
+    let ground = t.height(r.pos.x, r.pos.y)
+    let soon = t.height(r.pos.x + r.vel.x * 0.35, r.pos.y + r.vel.y * 0.35)
+    if r.pos.z + r.vel.z * 0.35 - 0.6 < soon && r.vel.z < 2.0 && turn == 0.0 { r.spin = squared(r.spin, std.f32.PI, 7.0 * DT) }
+    if r.air_time > 0.1 && r.vel.z < 1.0 && r.on_rail_top(t) { return }
+    if r.pos.z <= ground {
+        r.pos.z = ground
+        r.land(t)
+    }
+}
+
+fn Ride.on_rail_top(mut r: Ride, t: freeski.terrain.Terrain) -> bool {
+    let (x, y, z) = (r.pos.x, r.pos.y, r.pos.z)
+    let bits = t.marks_at(x, y)
+    if bits == 0 { return false }
+    for k in 0..t.park.len() {
+        if (bits >> k.to_u32()) & 1 == 0 || !t.park[k].kind.is_rail() { continue }
+        let (along, _) = t.park[k].local(x, y)
+        let top = t.park[k].top(t, along)
+        if z < top + 0.08 && z > top - 0.5 && r.mount(t, x, y, top) { return true }
+    }
+    false
+}
+
+fn Ride.land(mut r: Ride, t: freeski.terrain.Terrain) {
+    r.airborne = false
+    let n = t.normal(r.pos.x, r.pos.y)
+    let impact = std.f32.max(-r.vel.dot(n), 0.0)
+    r.vel = r.vel.add(n.times(impact))
+    impact += std.f32.max(r.left_at - r.pos.z - GUIDED_DROP, 0.0) * DROP_IMPACT
+    let cushion = POWDER_CUSHION * (1.0 - t.groom_at(r.pos.x, r.pos.y))
+    if impact > HARD_LANDING + cushion || impact > ROCK_LANDING && t.rock_at(r.pos.x, r.pos.y) > 0.7 || off_spin(r) > 1.2 || off_flip(r) > 1.05 { r.crash(); return }
+    let landing = r.judge(std.f32.max(impact - cushion, 0.0))
+    if landing is .Sketchy { r.vel = r.vel.times(0.8) }
+    r.turn_around()
+    if std.f32.hypot(r.vel.x, r.vel.y) > 1.0 { r.heading = std.f32.atan2(r.vel.x, r.vel.y) }
+    let (flip, spin) = (freeski.space.wrap(r.flip), r.spin - std.f32.round(r.spin / std.f32.PI) * std.f32.PI)
+    r.settle()
+    r.flip = flip
+    r.spin = spin
+    r.dip = std.f32.min(DEEPEST_DIP, 0.3 + impact * 0.08)
+}
+
+/// Notes which way the skis point after an odd number of half turns.
+fn Ride.turn_around(mut r: Ride) {
+    if std.f32.abs(std.f32.round(r.spin / std.f32.PI)).to_u64() % 2 == 1 { r.switched = !r.switched }
+}
+
+fn off_spin(r: Ride) -> f32 {
+    let halves = std.f32.round(r.spin / std.f32.PI)
+    std.f32.abs(r.spin - halves * std.f32.PI)
+}
+
+/// Pays for the jump that just ended.
+fn Ride.judge(mut r: Ride, impact: f32) -> freeski.tricks.Landing {
+    let off = std.f32.max(off_spin(r), off_flip(r))
+    let landing: freeski.tricks.Landing = if off > 0.6 || impact > ROUGH_LANDING { .Sketchy } else if off < 0.2 { .Clean } else { .Fine }
+    let feat = freeski.tricks.Feat {
+        halves: std.f32.abs(std.f32.round(r.spin / std.f32.PI)).to_u64()
+        flips: std.f32.round(r.flip / std.f32.TAU).to_i64()
+        grab: if r.grab_time > 0.25 { r.best_grab } else { .None }
+        from_switch: r.from_switch
+    }
+    if r.air_time < if feat.plain() { 0.6 } else { 0.35 } { return .Fine }
+    let paid = r.chain.score(feat, feat.points(r.air_time, r.grab_time), landing)
+    r.score += paid
+    let name = feat.name()
+    if landing is .Sketchy { name.push(" (skrangla)") } else if landing is .Clean && !feat.plain() { name.push(" – reint!") }
+    if r.chain.links > 1 { name.push("  ×${decimal(r.chain.quarters())}") }
+    r.trick = Trick { name: move name, points: paid, age: 0.0 }
+    landing
+}
+
+/// A number of quarters as text with a decimal comma.
+fn decimal(quarters: u64) -> str {
+    let rest = match quarters % 4 { 0 => "", 1 => ",25", 2 => ",5", _ => ",75" }
+    "${quarters / 4}$rest"
+}
+
+pub fn grab_name(g: Grab) -> str {
+    match g { .None => "", .Safety => "Safety", .Mute => "Mute", .Tail => "Tail", .Japan => "Japan" }
+}

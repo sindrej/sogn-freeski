@@ -1,0 +1,35 @@
+namespace freeski.scene
+
+test "the slope of a swell matches its heights" {
+    for k in 0..200u64 {
+        let (x, y) = (k.to_f32() * 7.31 + 100.0, k.to_f32() * 3.17 + 50.0)
+        let (h, east, north) = swell(x, y, 19.0, 21)
+        assert std.f32.abs(h - drift(x, y, 19.0, 21)) < 0.001
+        let e: f32 = 0.25
+        assert std.f32.abs((drift(x + e, y, 19.0, 21) - drift(x - e, y, 19.0, 21)) / (2.0 * e) - east) < 0.01
+        assert std.f32.abs((drift(x, y + e, 19.0, 21) - drift(x, y - e, 19.0, 21)) / (2.0 * e) - north) < 0.01
+    }
+}
+
+test "combed snow fades out at the sides and past the end of a run" {
+    let p = Pass { run: 0, ax: 0.0, ay: 0.0, bx: 100.0, by: 0.0, head: true, tail: false }
+    assert p.cover(50.0, 0.0) == 1.0
+    assert p.cover(50.0, COMB_END) == 0.0
+    let half = p.cover(-COMB_TAIL * 0.5, 0.0)
+    assert half > 0.4 && half < 0.6
+    assert p.cover(-COMB_TAIL, 0.0) == 0.0
+}
+
+test "the middle line of every run turns without breaks" {
+    for line in runs() {
+        for (x, y) in line {
+            let spine = ribs(line, freeski.space.v3(x, y, 0.0))
+            for i in 1..spine.len() {
+                let (a, b) = (spine[i - 1], spine[i])
+                let gap = std.f32.hypot(b.x - a.x, b.y - a.y)
+                if gap > 3.0 { continue }
+                assert a.east * b.east + a.north * b.north > 0.8
+            }
+        }
+    }
+}

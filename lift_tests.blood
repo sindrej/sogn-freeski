@@ -1,0 +1,22 @@
+namespace freeski
+
+test "lifts keep their ropes high enough for free hangers and their riders on the left" {
+    let g = Game.new()
+    let count: u64 = 0
+    for lift in g.scenery.lifts {
+        if lift.kind is .Plain { continue }
+        count += 1
+        let hang = if lift.kind is .Poma { freeski.poma.HANG } else { freeski.tbar.HANG }
+        let left = freeski.space.v3(0.0, 0.0, 1.0).cross(lift.top.sub(lift.bottom))
+        assert lift.across().dot(left) > 0.0
+        for side in [-1.0f32, 1.0] {
+            for i in 1..lift.masts.len() {
+                for k in 0..=20u64 {
+                    let p = freeski.scenery.sagging(lift.rope(i - 1, side), lift.rope(i, side), k.to_f32() / 20.0)
+                    assert p.z - g.mountain.height(p.x, p.y) > hang + 0.1
+                }
+            }
+        }
+    }
+    assert count == 2
+}

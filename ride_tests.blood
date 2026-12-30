@@ -1,0 +1,371 @@
+namespace freeski.ride
+
+/// A skier `back` metres above a feature, moving straight at it.
+fn approach(t: freeski.terrain.Terrain, k: u64, back: f32, speed: f32) -> Ride {
+    let f = t.park[k]
+    let (x, y) = f.point(-back, 0.0)
+    let heading = std.f32.atan2(f.east, f.north)
+    let r = Ride.new(t, x, y, heading)
+    r.vel = r.vel.unit().times(speed)
+    r
+}
+
+fn until_down(mut r: Ride, t: freeski.terrain.Terrain, c: Controls) {
+    for _ in 0..900u64 {
+        r.step(t, c, Gear {})
+        if !r.airborne || r.crash_left > 0.0 { return }
+    }
+}
+
+fn until_up(mut r: Ride, t: freeski.terrain.Terrain, c: Controls) {
+    for _ in 0..600u64 {
+        if r.airborne { return }
+        r.step(t, c, Gear {})
+    }
+}
+
+test "every jump throws the skier onto its landing" {
+    let t = freeski.terrain.load()
+    for k in 0..t.park.len() {
+        let f = t.park[k]
+        if f.kind.is_rail() { continue }
+        let s = f.kind.shape()
+        for speed in [12.0f32, 13.5, 15.0, 16.5] {
+            let r = approach(t, k, s.ramp + 6.0, speed)
+            until_up(mut r, t, Controls {})
+            assert r.airborne
+            until_down(mut r, t, Controls {})
+            let (along, _) = f.local(r.pos.x, r.pos.y)
+            assert r.crash_left <= 0.0
+            assert along > s.table * 0.6 && along < 36.0
+        }
+    }
+}
+
+test "riding the park line from its start clears the first jump" {
+    let t = freeski.terrain.load()
+    let (x, y, heading) = freeski.park.start()
+    let r = Ride.new(t, x, y, heading)
+    let jumps: u64 = 0
+    let was = false
+    for _ in 0..4800u64 {
+        r.step(t, Controls {}, Gear {})
+        if r.airborne && !was { jumps += 1 }
+        was = r.airborne
+        assert r.crash_left <= 0.0
+    }
+    assert jumps >= 3
+}
+
+test "a rail is ridden to its end and pays by the metre" {
+    let t = freeski.terrain.load()
+    for k in 0..t.park.len() {
+        if !t.park[k].kind.is_rail() { continue }
+        let r = approach(t, k, 6.0, 11.0)
+        let far: f32 = 0.0
+        for _ in 0..400u64 {
+            r.step(t, Controls {}, Gear {})
+            if r.grinding { far = std.f32.max(far, r.rail_at) }
+        }
+        assert far > t.park[k].long - 0.5
+        assert r.score > 0 && r.crash_left <= 0.0
+    }
+}
+
+test "holding an arrow across a rail makes a boardslide" {
+    let t = freeski.terrain.load()
+    let r = approach(t, 4, 6.0, 11.0)
+    for _ in 0..40u64 { r.step(t, Controls {}, Gear {}) }
+    until_up(mut r, t, Controls { right: true })
+    assert r.trick.name.contains("Boardslide")
+    until_down(mut r, t, Controls {})
+    assert r.crash_left <= 0.0
+}
+
+/// Holds `c` for the first `hold` seconds of a jump and reports the ride after landing.
+fn trick(t: freeski.terrain.Terrain, k: u64, speed: f32, c: Controls, hold: f32) -> Ride {
+    let r = approach(t, k, 18.0, speed)
+    until_up(mut r, t, Controls {})
+    while r.airborne && r.air_time < hold { r.step(t, c, Gear {}) }
+    until_down(mut r, t, Controls {})
+    move r
+}
+
+test "tricks are named, landed and paid" {
+    let t = freeski.terrain.load()
+    let spin = trick(t, 1, 15.5, Controls { right: true, grab: .Mute }, 0.85)
+    assert spin.crash_left <= 0.0 && spin.trick.name.contains("360 Mute")
+    let flip = trick(t, 1, 15.0, Controls { brake: true }, 1.0)
+    assert flip.crash_left <= 0.0 && flip.trick.name.contains("Bakflip")
+    let cork = trick(t, 2, 16.5, Controls { tuck: true, left: true }, 0.9)
+    assert cork.crash_left <= 0.0 && cork.trick.name.contains("Cork")
+    let half = trick(t, 0, 13.5, Controls { left: true }, 0.4)
+    assert half.switched && half.trick.name.contains("180")
+}
+
+test "a flip started just before the snow ends in a crash" {
+    let t = freeski.terrain.load()
+    let r = approach(t, 0, 10.0, 16.0)
+    until_up(mut r, t, Controls {})
+    let low = Ride { pos: r.pos.add(freeski.space.v3(0.0, 0.0, 0.4)), vel: r.vel, airborne: true, flip: 2.6, air_time: 1.0 }
+    until_down(mut low, t, Controls {})
+    assert low.crash_left > 0.0
+}
+
+test "tucking into a jump does not start a flip" {
+    let t = freeski.terrain.load()
+    let r = approach(t, 1, 18.0, 15.0)
+    let c = Controls { tuck: true }
+    until_up(mut r, t, c)
+    until_down(mut r, t, c)
+    assert r.crash_left <= 0.0 && std.f32.abs(r.flip) < 0.1
+}
+
+test "a crashed skier gets up and can ride on" {
+    let t = freeski.terrain.load()
+    let r = approach(t, 0, 10.0, 12.0)
+    r.crash()
+    for _ in 0..600u64 { r.step(t, Controls {}, Gear {}) }
+    assert r.crash_left <= 0.0 && r.speed() > 2.0
+}
+
+/// Kinetic and potential energy per kilogram.
+fn energy(r: Ride) -> f32 { 0.5 * r.vel.dot(r.vel) + 9.81 * r.pos.z }
+
+/// Rides without jumping and checks that energy never rises while the skier is too fast to skate.
+fn runs_down(t: freeski.terrain.Terrain, x: f32, y: f32, c: Controls) {
+    let n = t.normal(x, y)
+    let r = Ride.new(t, x, y, std.f32.atan2(n.x, n.y))
+    r.vel = r.vel.unit().times(12.0)
+    let least = energy(r)
+    for _ in 0..2400u64 {
+        if r.crash_left > 0.0 { return }
+        r.step(t, c, Gear {})
+        if r.speed() < 5.5 { least = energy(r) }
+        assert energy(r) < least + 0.05
+        least = std.f32.min(least, energy(r))
+    }
+}
+
+test "energy never rises while gliding, turning and flying" {
+    let t = freeski.terrain.load()
+    for c in [Controls {}, Controls { tuck: true }, Controls { left: true }, Controls { right: true }, Controls { right: true, tuck: true }] {
+        for run in freeski.data.RUNS {
+            let (x, y) = freeski.data.RUN_POINTS[run.first]
+            if freeski.terrain.inside(x, y) { runs_down(t, x, y, c) }
+        }
+        for k in 0..14u64 {
+            let (x, y) = t.clear_spot(2050.0 + k.to_f32() * 70.0, 2200.0)
+            runs_down(t, x, y, c)
+        }
+    }
+}
+
+/// One bot down every piste, or down 14 lines off them.
+fn tour(t: freeski.terrain.Terrain, bot: u64, wild: bool) -> freeski.probe.Log {
+    let l = freeski.probe.Log {}
+    for run in freeski.data.RUNS {
+        let (x, y) = freeski.data.RUN_POINTS[run.first]
+        if !wild && freeski.terrain.inside(x, y) { freeski.probe.ride(t, x, y, bot, mut l) }
+    }
+    for k in 0..14u64 {
+        let (x, y) = t.clear_spot(2050.0 + k.to_f32() * 70.0, 2200.0)
+        if wild { freeski.probe.ride(t, x, y, bot, mut l) }
+    }
+    l
+}
+
+test "speeds stay those of a skier and carving costs speed" {
+    let t = freeski.terrain.load()
+    let (straight, tuck, carve, low) = (tour(t, 0, false), tour(t, 1, false), tour(t, 2, false), tour(t, 3, false))
+    assert straight.top * 3.6 > 60.0 && straight.top * 3.6 < 85.0
+    assert tuck.top > straight.top && tuck.top * 3.6 < 110.0
+    assert carve.sum < straight.sum * 0.85 && low.sum < tuck.sum * 0.85
+    assert carve.top < straight.top && low.top < tuck.top
+    assert tuck.far < 15.0 && low.far < 15.0
+}
+
+test "no line off the pistes is faster or flies further than a skier could" {
+    let t = freeski.terrain.load()
+    for bot in 0..4u64 {
+        let l = tour(t, bot, true)
+        assert l.snow * 3.6 < 120.0 && l.top * 3.6 < 130.0
+        assert l.far < 45.0 && l.held < 14.0
+    }
+}
+
+/// A skier on a gentle, groomed part of the park lane, moving straight down it.
+fn on_piste(t: freeski.terrain.Terrain, speed: f32) -> Ride {
+    let (x, y, heading) = freeski.park.start()
+    let r = Ride.new(t, x, y, heading)
+    r.vel = r.vel.unit().times(speed)
+    r
+}
+
+test "a hard brake stops from 50 km/h within a believable distance, skis across" {
+    let t = freeski.terrain.load()
+    let r = on_piste(t, 13.9)
+    let from = r.pos
+    for _ in 0..600u64 {
+        r.step(t, Controls { brake: true }, Gear {})
+        assert r.speed() < 1.0 || r.time < 0.4 || std.f32.abs(r.skid) > 1.0
+    }
+    let far = r.pos.sub(from).length()
+    assert r.speed() < 0.5 && far > 13.0 && far < 25.0
+    assert std.f32.abs(freeski.space.wrap(r.heading - on_piste(t, 5.0).heading)) < 0.2
+}
+
+test "a turn pulls one to two g and still answers quickly" {
+    for speed in [8.3f32, 12.0, 16.7, 25.0] {
+        let g = speed * swing(speed, 1.0, Gear {}) / GRAVITY
+        assert g > 0.9 && g < 2.0
+    }
+    assert swing(8.3, 1.0, Gear {}) > 1.2 && swing(16.7, 1.0, Gear {}) > 0.75
+}
+
+test "a jump from the flat lifts the skier about half a metre" {
+    let (x, y) = flattest()
+    let t = freeski.terrain.load()
+    let r = Ride.new(t, x, y, 0.0)
+    let most: f32 = 0.0
+    r.step(t, Controls { jump: true }, Gear {})
+    assert r.airborne
+    while r.airborne {
+        r.step(t, Controls {}, Gear {})
+        most = std.f32.max(most, r.pos.z - t.height(r.pos.x, r.pos.y))
+    }
+    assert most > 0.4 && most < 0.6
+}
+
+test "a tuck held over a lip flips once it is pressed again" {
+    let t = freeski.terrain.load()
+    let r = approach(t, 2, 18.0, 15.0)
+    let c = Controls { tuck: true }
+    until_up(mut r, t, c)
+    for _ in 0..8u64 { r.step(t, c, Gear {}) }
+    assert r.flip == 0.0
+    r.step(t, Controls {}, Gear {})
+    until_down(mut r, t, c)
+    assert r.crash_left <= 0.0 && r.trick.name.contains("Frontflip")
+}
+
+test "a backflip can be landed off a natural drop" {
+    let t = freeski.terrain.load()
+    let landed: u64 = 0
+    for k in 0..40u64 {
+        let (x, y) = t.clear_spot(2050.0 + k.to_f32() * 25.0, 2150.0)
+        let r = Ride.new(t, x, y, std.f32.PI)
+        let (back, from) = (false, 0.0f32)
+        for i in 0..2400u64 {
+            let go = i % 120 < 6
+            if !r.airborne { from = r.pos.z }
+            back = go || (back && r.airborne)
+            r.step(t, Controls { jump: go, brake: back }, Gear {})
+            if r.trick.age < DT && r.trick.name.contains("Bakflip") && from - r.pos.z > 3.0 { landed += 1 }
+        }
+    }
+    assert landed > 0
+}
+
+/// The most level of the points along the pistes.
+fn flattest() -> (f32, f32) {
+    let t = freeski.terrain.load()
+    let best = freeski.data.RUN_POINTS[0]
+    for (x, y) in freeski.data.RUN_POINTS {
+        if freeski.terrain.inside(x, y) && t.steepness(x, y) < t.steepness(best.0, best.1) { best = (x, y) }
+    }
+    best
+}
+
+test "both flips land on medium and large jumps, thrown with the jump or in the air" {
+    let t = freeski.terrain.load()
+    for k in [1u64, 2, 7, 9] {
+        for speed in [13.9f32, 15.0, 16.0] {
+            for back in [true, false] {
+                for late in [true, false] {
+                    let r = freeski.probe.turned_over(t, k, speed, Controls { brake: back, tuck: !back }, late, 9.0)
+                    assert r.crash_left <= 0.0
+                    assert r.trick.name.contains(if back { "Bakflip" } else { "Frontflip" })
+                }
+            }
+        }
+    }
+}
+
+test "a flip takes about a second" {
+    let t = freeski.terrain.load()
+    let r = approach(t, 2, 18.0, 16.0)
+    until_up(mut r, t, Controls {})
+    let most: f32 = 0.0
+    while r.airborne {
+        r.step(t, Controls { brake: true }, Gear {})
+        most = std.f32.max(most, std.f32.abs(r.flip_rate))
+    }
+    assert most > std.f32.TAU / 1.4 && most < std.f32.TAU / 0.85
+}
+
+test "arrows held or pressed in a jump from the flat do not flip the skier on any skis" {
+    let t = freeski.terrain.load()
+    let (x, y) = flattest()
+    for ski in freeski.look.SKIS {
+        for arrow in [Controls { tuck: true }, Controls { brake: true }] {
+            for late in 0..60u64 {
+                let r = Ride.new(t, x, y, 0.0)
+                r.step(t, Controls { jump: true, tuck: arrow.tuck && late == 0, brake: arrow.brake && late == 0 }, ski.gear)
+                for _ in 0..late { r.step(t, Controls {}, ski.gear) }
+                for _ in 0..200u64 { if r.airborne { r.step(t, arrow, ski.gear) } }
+                assert !r.airborne && r.crash_left <= 0.0 && r.flip == 0.0
+            }
+        }
+    }
+}
+
+/// How a backflip pressed `wait` seconds after the lip of a medium jump ends.
+fn pressed_after(t: freeski.terrain.Terrain, wait: f32) -> Ride {
+    let r = approach(t, 1, 12.5, 15.0)
+    until_up(mut r, t, Controls {})
+    while r.air_time < wait { r.step(t, Controls {}, Gear {}) }
+    until_down(mut r, t, Controls { brake: true })
+    move r
+}
+
+test "a flip pressed in the air lands when early, crashes when late and is ignored near the snow" {
+    let t = freeski.terrain.load()
+    let early = pressed_after(t, 0.1)
+    assert early.crash_left <= 0.0 && early.trick.name.contains("Bakflip")
+    let late = pressed_after(t, 0.35)
+    assert late.crash_left > 0.0 && late.flip > 2.0 && late.flip < 5.3
+    let low = pressed_after(t, 0.8)
+    assert low.crash_left <= 0.0 && low.flip == 0.0
+}
+
+test "a held landing eases crouch, flip and spin instead of snapping" {
+    let t = freeski.terrain.load()
+    let (x, y, heading) = freeski.park.start()
+    let at = t.at(x, y).add(freeski.space.v3(0.0, 0.0, 0.02))
+    let ahead = Ride.new(t, x, y, heading).vel.unit()
+    let r = Ride { pos: at, vel: ahead.times(10.0).add(freeski.space.v3(0.0, 0.0, -5.0)), heading, airborne: true, air_time: 0.5, flip: std.f32.TAU - 0.5, spin: std.f32.PI + 0.4 }
+    let (flip, spin, crouch) = (-0.5f32, 0.4f32, r.crouch)
+    let most: f32 = 0.0
+    for _ in 0..60u64 {
+        r.step(t, Controls {}, Gear {})
+        assert !r.airborne && r.crash_left <= 0.0 && r.switched
+        assert std.f32.abs(r.flip - flip) < 0.08 && std.f32.abs(r.spin - spin) < 0.08
+        assert std.f32.abs(r.crouch - crouch) < 0.13
+        flip = r.flip
+        spin = r.spin
+        crouch = r.crouch
+        most = std.f32.max(most, crouch)
+    }
+    assert most > 0.4 && most <= 0.75
+    assert std.f32.abs(flip) < 0.01 && std.f32.abs(spin) < 0.01
+}
+
+test "a jump right after a landing starts without old rotation" {
+    let t = freeski.terrain.load()
+    let r = on_piste(t, 10.0)
+    r.flip = 0.5
+    r.spin = 0.4
+    r.step(t, Controls { jump: true }, Gear {})
+    assert r.airborne && r.flip == 0.0 && r.spin == 0.0
+}

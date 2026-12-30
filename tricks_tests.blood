@@ -1,0 +1,27 @@
+namespace freeski.tricks
+
+test "feats read like ski jargon" {
+    assert Feat { halves: 2, grab: .Mute }.name() == "360 Mute"
+    assert Feat { halves: 4, flips: 1, from_switch: true }.name() == "Switch Cork 720"
+    assert Feat { flips: 2 }.name() == "Dobbel Bakflip"
+    assert Feat { flips: -1, halves: 1 }.name() == "Frontflip 180"
+    assert Feat {}.name() == "Hopp"
+}
+
+test "new tricks build the chain and repeats pay less" {
+    let c = Chain {}
+    let spin = Feat { halves: 2 }
+    let first = c.score(spin, 400, .Fine)
+    let again = c.score(spin, 400, .Fine)
+    assert first == 400 && again == 200 && c.links == 1
+    assert c.score(Feat { flips: 1 }, 400, .Fine) == 500
+    assert c.score(Feat { flips: -1 }, 400, .Sketchy) == 200 && c.links == 0
+}
+
+test "a chain runs out" {
+    let c = Chain {}
+    c.link()
+    c.link()
+    c.wait(LINK_TIME + 1.0)
+    assert c.links == 0 && c.quarters() == 4
+}

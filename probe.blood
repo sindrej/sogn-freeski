@@ -1,0 +1,165 @@
+/// Developer tool: rides the mountain with simple bots and prints speeds and jumps.
+///
+/// usage: blood run --release freeski.probe.main [-- park | flips]
+namespace freeski.probe
+
+const BOTS: [str; 5] = ["straight", "tuck", "carve", "carve+tuck", "pop"]
+
+/// What a ride came to, in metres and seconds: speeds, the longest and highest jumps, and the highest one landed.
+@derive(Copy)
+pub struct Log {
+    pub top: f32 = 0.0
+    pub snow: f32 = 0.0
+    pub sum: f32 = 0.0
+    pub far: f32 = 0.0
+    pub air: f32 = 0.0
+    pub drop: f32 = 0.0
+    pub held: f32 = 0.0
+    pub jumps: u64 = 0
+    pub falls: u64 = 0
+}
+
+/// Heads down the fall line; carving bots swing about it.
+fn steer(t: freeski.terrain.Terrain, r: freeski.ride.Ride, bot: u64, i: u64) -> freeski.ride.Controls {
+    let n = t.normal(r.pos.x, r.pos.y)
+    let c = freeski.ride.Controls { tuck: bot == 1 || bot == 3, jump: bot == 4 && i % 240 < 6 }
+    let swing = if bot == 2 || bot == 3 { 0.9 * std.f32.sin(i.to_f32() * 0.0166667 * 2.2) } else { 0.0 }
+    let off = freeski.space.wrap(std.f32.atan2(n.x, n.y) + swing - r.heading)
+    if !r.airborne { c.right = off > 0.12; c.left = off < -0.12 }
+    c
+}
+
+/// Rides 45 seconds from a point with bot number `bot` and adds to the log.
+pub fn ride(t: freeski.terrain.Terrain, x: f32, y: f32, bot: u64, mut l: Log) {
+    let n = t.normal(x, y)
+    let r = freeski.ride.Ride.new(t, x, y, std.f32.atan2(n.x, n.y))
+    let (was, crashed) = (false, false)
+    let from = r.pos
+    for i in 0..5400u64 {
+        r.step(t, steer(t, r, bot, i / 2), freeski.ride.Gear {})
+        l.top = std.f32.max(l.top, r.speed())
+        l.sum += r.speed() / 5400.0
+        if r.airborne && !was { from = r.pos }
+        if was && !r.airborne {
+            l.jumps += 1
+            l.far = std.f32.max(l.far, std.f32.hypot(r.pos.x - from.x, r.pos.y - from.y))
+            l.drop = std.f32.max(l.drop, from.z - r.pos.z)
+        }
+        if was && !r.airborne && r.crash_left <= 0.0 { l.held = std.f32.max(l.held, from.z - r.pos.z) }
+        if !r.airborne { l.snow = std.f32.max(l.snow, r.speed()) }
+        if r.airborne { l.air = std.f32.max(l.air, r.air_time) }
+        was = r.airborne && r.crash_left <= 0.0
+        if r.crash_left > 0.0 && !crashed { l.falls += 1 }
+        crashed = r.crash_left > 0.0
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let t = freeski.terrain.load()
+        if std.os.args().len() > 0 { if std.os.args()[0] == "flips" { flips(t)? } else { park(t)? }; return }
+        for bot in 0..BOTS.len() {
+            let (pistes, wild) = (Log {}, Log {})
+            for run in freeski.data.RUNS {
+                let (x, y) = freeski.data.RUN_POINTS[run.first]
+                if freeski.terrain.inside(x, y) { ride(t, x, y, bot, mut pistes) }
+            }
+            for k in 0..14u64 {
+                let (x, y) = t.clear_spot(2050.0 + k.to_f32() * 70.0, 2200.0)
+                ride(t, x, y, bot, mut wild)
+            }
+            for (name, l, runs) in [("pistes", pistes, freeski.data.RUNS.len()), ("offpiste", wild, 14)] {
+                std.sys.Stdio.write_out("${BOTS[bot]} $name: top ${(l.top * 3.6).to_u64()} km/h (${(l.snow * 3.6).to_u64()} on snow), mean ${(l.sum * 3.6 / runs.to_f32()).to_u64()} km/h, longest jump ${l.far.to_u64()} m / ${(l.air * 10.0).to_u64()} ds / drop ${l.drop.to_u64()} m (${l.held.to_u64()} m held), jumps ${l.jumps}, falls ${l.falls}\n")?
+            }
+        }
+    }
+}
+
+/// How a jump off feature `k` goes at a speed 3 metres above its run-up.
+fn leap(t: freeski.terrain.Terrain, k: u64, speed: f32) -> (f32, f32, f32, bool) {
+    let f = t.park[k]
+    let (x, y) = f.point(-f.kind.shape().ramp - 3.0, 0.0)
+    let r = freeski.ride.Ride.new(t, x, y, std.f32.atan2(f.east, f.north))
+    r.vel = r.vel.unit().times(speed)
+    let none = freeski.ride.Controls {}
+    for _ in 0..600u64 { if !r.airborne { r.step(t, none, freeski.ride.Gear {}) } }
+    let (from, air, off) = (r.pos, 0.0f32, r.speed())
+    for _ in 0..900u64 {
+        if !r.airborne || r.crash_left > 0.0 { continue }
+        air = r.air_time
+        r.step(t, none, freeski.ride.Gear {})
+    }
+    (off, std.f32.hypot(r.pos.x - from.x, r.pos.y - from.y), air, r.crash_left > 0.0)
+}
+
+/// Prints every jump at several speeds, and the speeds of a rider who only stands from the park's start.
+fn park(t: freeski.terrain.Terrain) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for k in 0..t.park.len() {
+        let f = t.park[k]
+        if f.kind.is_rail() { continue }
+        let (bx, by) = f.point(-20.0, 0.0)
+        std.sys.Stdio.write_out("$k ${f.kind} fall ${((t.ground(bx, by) - t.ground(f.x, f.y)) * 5.0).to_i64()}%:")?
+        for kmh in [30.0f32, 36.0, 42.0, 48.0, 54.0, 60.0, 70.0] {
+            let (off, far, air, fell) = leap(t, k, kmh / 3.6)
+            std.sys.Stdio.write_out(" | ${kmh.to_u64()}>${(off * 3.6).to_u64()} ${far.to_u64()} m ${(air * 100.0).to_u64()} cs${if fell { " FALL" } else { "" }}")?
+        }
+        std.sys.Stdio.write_out("\n")?
+    }
+    for low in [false, true] { line(t, low)? }
+}
+
+/// Prints a ride down the park line, standing or tucked.
+fn line(t: freeski.terrain.Terrain, low: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(if low { "park line, tucked\n" } else { "park line, standing\n" })?
+    let (x, y, heading) = freeski.park.start()
+    let r = freeski.ride.Ride.new(t, x, y, heading)
+    let was = false
+    for i in 0..4200u64 {
+        r.step(t, freeski.ride.Controls { tuck: low }, freeski.ride.Gear {})
+        if r.airborne != was || i % 600 == 0 {
+            let down = std.f32.hypot(r.pos.x - x, r.pos.y - y)
+            std.sys.Stdio.write_out("${i / 12} ds: ${down.to_u64()} m, ${(r.speed() * 3.6).to_u64()} km/h${if r.airborne { " air" } else { "" }}${if r.crash_left > 0.0 { " FALL" } else { "" }}\n")?
+        }
+        was = r.airborne
+    }
+}
+
+/// A flip off feature `k`: the arrow goes down with the jump on the run-up, or just after the lip.
+pub fn turned_over(t: freeski.terrain.Terrain, k: u64, speed: f32, arrow: freeski.ride.Controls, late: bool, hold: f32) -> freeski.ride.Ride {
+    let f = t.park[k]
+    let ramp = f.kind.shape().ramp
+    let (x, y) = f.point(-ramp - 3.0, 0.0)
+    let r = freeski.ride.Ride.new(t, x, y, std.f32.atan2(f.east, f.north))
+    r.vel = r.vel.unit().times(speed)
+    let (was, held) = (false, 0.0f32)
+    for _ in 0..900u64 {
+        if was && !r.airborne || r.crash_left > 0.0 { continue }
+        let (along, _) = f.local(r.pos.x, r.pos.y)
+        let c = freeski.ride.Controls {}
+        let go = if late { r.airborne && r.air_time > 0.1 } else { along > -ramp * 0.4 }
+        if go && held < hold {
+            held += freeski.ride.DT
+            c = arrow
+            c.jump = !late
+        }
+        r.step(t, c, freeski.ride.Gear {})
+        was = was || r.airborne
+    }
+    move r
+}
+
+/// Prints how flips end on every jump, by approach speed.
+fn flips(t: freeski.terrain.Terrain) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for (name, back, late, hold) in [("back+jump held", true, false, 9.0f32), ("front+jump held", false, false, 9.0), ("back+jump 0.4 s", true, false, 0.4), ("back late held", true, true, 9.0), ("front late 0.4 s", false, true, 0.4)] {
+        std.sys.Stdio.write_out("$name\n")?
+        for k in 0..t.park.len() {
+            if t.park[k].kind.is_rail() { continue }
+            std.sys.Stdio.write_out("  $k ${t.park[k].kind}")?
+            for kmh in [36.0f32, 42.0, 48.0, 54.0, 60.0, 66.0] {
+                let r = turned_over(t, k, kmh / 3.6, freeski.ride.Controls { brake: back, tuck: !back }, late, hold)
+                std.sys.Stdio.write_out(" | ${kmh.to_u64()} ${r.trick.name} ${(r.flip * 57.3).to_i64()}")?
+            }
+            std.sys.Stdio.write_out("\n")?
+        }
+    }
+}

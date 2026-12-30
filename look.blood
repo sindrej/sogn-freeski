@@ -1,0 +1,138 @@
+/// The player's own skier: clothes, equipment and skis.
+namespace freeski.look
+
+/// A colour the player can pick, with its display name.
+pub struct Dye { pub name: str, pub ink: u32 }
+
+pub const CLOTHS: [Dye; 10] = [
+    Dye { name: "Raudoransje", ink: 0xe4572e },
+    Dye { name: "Gul", ink: 0xf2c14e },
+    Dye { name: "Grøn", ink: 0x3fa34d },
+    Dye { name: "Turkis", ink: 0x2ec4b6 },
+    Dye { name: "Blå", ink: 0x2f6fde },
+    Dye { name: "Marineblå", ink: 0x24344d },
+    Dye { name: "Lilla", ink: 0x8a4fd3 },
+    Dye { name: "Rosa", ink: 0xff5d9e },
+    Dye { name: "Kvit", ink: 0xf4f6fa },
+    Dye { name: "Svart", ink: 0x20242e },
+]
+
+pub const SKINS: [Dye; 6] = [
+    Dye { name: "Hudtone 1", ink: 0xf6d3bd },
+    Dye { name: "Hudtone 2", ink: 0xe0ac86 },
+    Dye { name: "Hudtone 3", ink: 0xc68a5e },
+    Dye { name: "Hudtone 4", ink: 0x9a6240 },
+    Dye { name: "Hudtone 5", ink: 0x6f4229 },
+    Dye { name: "Hudtone 6", ink: 0x472a1b },
+]
+
+@derive(Copy, Eq, Show)
+pub enum Part { Jacket, Accent, Pants, Headwear, Goggles, Gloves, Boots, Skin }
+
+pub const PARTS: [Part; 8] = [.Jacket, .Accent, .Pants, .Headwear, .Goggles, .Gloves, .Boots, .Skin]
+
+@derive(Copy, Eq, Show)
+pub enum Pattern { Solid, Stripe, TwoTone, Sleeves }
+
+pub const PATTERNS: [Pattern; 4] = [.Solid, .Stripe, .TwoTone, .Sleeves]
+
+@derive(Copy, Eq, Show)
+pub enum Hat { Helmet, Beanie }
+
+pub const HATS: [Hat; 2] = [.Helmet, .Beanie]
+
+@derive(Copy, Eq, Show)
+pub struct Outfit {
+    pub jacket: u32 = 0xe4572e
+    pub accent: u32 = 0xf4f6fa
+    pub pants: u32 = 0x24344d
+    pub headwear: u32 = 0xf2c14e
+    pub goggles: u32 = 0x2ec4b6
+    pub gloves: u32 = 0x20242e
+    pub boots: u32 = 0x20242e
+    pub skin: u32 = 0xe0ac86
+    pub pattern: Pattern = .Stripe
+    pub hat: Hat = .Helmet
+    pub skis: u64 = 0
+}
+
+/// A pair of skis: what it is made for, its colours and how it rides.
+pub struct Ski { pub name: str, pub kind: str, pub ink: u32, pub accent: u32, pub gear: freeski.ride.Gear }
+
+pub const SKIS: [Ski; 6] = [
+    Ski { name: "Heggmyr", kind: "Allround", ink: 0x2ec4b6, accent: 0xf4f6fa, gear: freeski.ride.Gear {} },
+    Ski { name: "Modvo", kind: "Park", ink: 0xff4d8d, accent: 0xffd23f, gear: freeski.ride.Gear { glide: 0.95, turn: 1.1, pop: 1.25, powder: 0.85 } },
+    Ski { name: "Skogo", kind: "Laussnø", ink: 0x4d7cff, accent: 0xbfe3ff, gear: freeski.ride.Gear { glide: 0.97, turn: 0.9, pop: 1.05, powder: 2.2 } },
+    Ski { name: "Sogna", kind: "Fart", ink: 0xffd23f, accent: 0x20242e, gear: freeski.ride.Gear { glide: 1.22, turn: 0.84, pop: 0.88, powder: 0.75 } },
+    Ski { name: "Tvangen", kind: "Carving", ink: 0xe23d3d, accent: 0xf4f6fa, gear: freeski.ride.Gear { glide: 1.08, turn: 1.18, pop: 0.92, powder: 0.65 } },
+    Ski { name: "Krokberg", kind: "Fjell", ink: 0x3fa34d, accent: 0xf2914e, gear: freeski.ride.Gear { glide: 1.1, turn: 0.94, pop: 1.1, powder: 1.6 } },
+]
+
+/// One choice made in the wardrobe.
+@derive(Copy, Eq, Show)
+pub enum Change {
+    Paint { part: Part, ink: u32 }
+    Cut(Pattern)
+    Wear(Hat)
+    Skis(u64)
+    Shuffle
+}
+
+pub fn Outfit.apply(mut o: Outfit, change: Change) {
+    match change {
+        .Paint { part, ink } => o.paint(part, ink)
+        .Cut(pattern) => o.pattern = pattern
+        .Wear(hat) => o.hat = hat
+        .Skis(i) => if i < SKIS.len() { o.skis = i }
+        .Shuffle => o = shuffled(std.perf.now_ns())
+    }
+}
+
+pub fn Outfit.ink(o: Outfit, part: Part) -> u32 {
+    match part {
+        .Jacket => o.jacket
+        .Accent => o.accent
+        .Pants => o.pants
+        .Headwear => o.headwear
+        .Goggles => o.goggles
+        .Gloves => o.gloves
+        .Boots => o.boots
+        .Skin => o.skin
+    }
+}
+
+pub fn Outfit.paint(mut o: Outfit, part: Part, ink: u32) {
+    match part {
+        .Jacket => o.jacket = ink
+        .Accent => o.accent = ink
+        .Pants => o.pants = ink
+        .Headwear => o.headwear = ink
+        .Goggles => o.goggles = ink
+        .Gloves => o.gloves = ink
+        .Boots => o.boots = ink
+        .Skin => o.skin = ink
+    }
+}
+
+pub fn dye_count(part: Part) -> u64 { if part is .Skin { SKINS.len() } else { CLOTHS.len() } }
+
+pub fn dye_ink(part: Part, i: u64) -> u32 { if part is .Skin { SKINS[i].ink } else { CLOTHS[i].ink } }
+
+pub fn dye_name(part: Part, i: u64) -> str { if part is .Skin { SKINS[i].name.clone() } else { CLOTHS[i].name.clone() } }
+
+/// True when `ink` is one of the colours offered for `part`.
+pub fn offers(part: Part, ink: u32) -> bool {
+    for i in 0..dye_count(part) { if dye_ink(part, i) == ink { return true } }
+    false
+}
+
+/// A repeatable random outfit.
+pub fn shuffled(seed: u64) -> Outfit {
+    let r = std.rand.seeded(seed)
+    let o = Outfit {}
+    for part in PARTS { o.paint(part, dye_ink(part, r.below(dye_count(part)))) }
+    o.pattern = PATTERNS[r.below(PATTERNS.len())]
+    o.hat = HATS[r.below(HATS.len())]
+    o.skis = r.below(SKIS.len())
+    o
+}

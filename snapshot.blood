@@ -1,0 +1,85 @@
+/// Developer tool: renders one frame without a window and writes it as a BMP.
+///
+/// usage: blood run freeski.snapshot.main -- OUT.bmp DROP SECONDS [STEER] [X Y TOWARD_X TOWARD_Y]
+namespace freeski.snapshot
+
+const W: u64 = 960
+const H: u64 = 600
+
+fn encoded(x: f32) -> u8 {
+    let c = std.f32.clamp(x, 0.0, 1.0)
+    (std.f32.pow(c, 1.0 / 2.2) * 255.0).to_u8()
+}
+
+/// Fills one triangle over the linear-light pixels.
+fn fill(mut px: Vec<f32>, t: ui.engine.TriInst) {
+    let (a, b, c) = (t.a.to_array(), t.b.to_array(), t.c.to_array())
+    let (ia, ib, ic) = (t.ink_a.to_array(), t.ink_b.to_array(), t.ink_c.to_array())
+    let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    if std.f32.abs(area) < 0.0001 { return }
+    let x0 = std.f32.clamp(std.f32.min(a[0], std.f32.min(b[0], c[0])), 0.0, W.to_f32()).to_u64()
+    let x1 = std.f32.clamp(std.f32.max(a[0], std.f32.max(b[0], c[0])) + 1.0, 0.0, W.to_f32()).to_u64()
+    let y0 = std.f32.clamp(std.f32.min(a[1], std.f32.min(b[1], c[1])), 0.0, H.to_f32()).to_u64()
+    let y1 = std.f32.clamp(std.f32.max(a[1], std.f32.max(b[1], c[1])) + 1.0, 0.0, H.to_f32()).to_u64()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (px_x, px_y) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let v = ((px_x - a[0]) * (c[1] - a[1]) - (px_y - a[1]) * (c[0] - a[0])) / area
+            let w = ((b[0] - a[0]) * (px_y - a[1]) - (b[1] - a[1]) * (px_x - a[0])) / area
+            let u = 1.0 - v - w
+            if u < 0.0 || v < 0.0 || w < 0.0 { continue }
+            let alpha = ia[3].to_f32() * u + ib[3].to_f32() * v + ic[3].to_f32() * w
+            let at = (y * W + x) * 3
+            for k in 0..3u64 { px[at + k] = px[at + k] * (1.0 - alpha) + ia[k].to_f32() * u + ib[k].to_f32() * v + ic[k].to_f32() * w }
+        }
+    }
+}
+
+/// Encodes triangles over a plain sky as a BMP of 960 by 600 pixels.
+pub fn bmp(tris: [ui.engine.TriInst]) -> Vec<u8> {
+    let px: Vec<f32> = Vec.with_capacity(W * H * 3)
+    let sky = freeski.scene.haze()
+    for _ in 0..W * H { px.push(sky.r * 0.6); px.push(sky.g * 0.75); px.push(sky.b) }
+    for t in tris { fill(mut px, t) }
+    let out = std.bytes.Bytes.with_capacity(W * H * 3 + 54)
+    out.push_str("BM")
+    out.push_u32_le((W * H * 3 + 54).to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(54)
+    out.push_u32_le(40)
+    out.push_u32_le(W.to_u32())
+    out.push_u32_le(H.to_u32())
+    out.push_u16_le(1)
+    out.push_u16_le(24)
+    for _ in 0..6u64 { out.push_u32_le(0) }
+    for row in 0..H {
+        for x in 0..W {
+            let at = ((H - 1 - row) * W + x) * 3
+            out.push_byte(encoded(px[at + 2]))
+            out.push_byte(encoded(px[at + 1]))
+            out.push_byte(encoded(px[at]))
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let g = freeski.Game.new()
+        g.start(std.num.parse_u64(args[1])?)
+        let frames = std.num.parse_u64(args[2])? * 60
+        if args.len() > 3 {
+            g.controls.right = args[3] == "right"
+            g.controls.brake = args[3] == "brake"
+        }
+        for _ in 0..frames { g.advance(0.0166667) }
+        if args.len() > 7 {
+            let (x, y) = (std.num.parse_f64(args[4])?.to_f32(), std.num.parse_f64(args[5])?.to_f32())
+            let (tx, ty) = (std.num.parse_f64(args[6])?.to_f32(), std.num.parse_f64(args[7])?.to_f32())
+            g.eye = g.mountain.at(x, y).add(freeski.space.v3(0.0, 0.0, 6.0))
+            g.target = g.mountain.at(tx, ty).add(freeski.space.v3(0.0, 0.0, 3.0))
+        }
+        std.sys.Fs.write(args[0], bmp(freeski.frame(g, W.to_f32(), H.to_f32())))?
+    }
+}

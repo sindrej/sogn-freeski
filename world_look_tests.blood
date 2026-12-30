@@ -1,0 +1,41 @@
+namespace freeski.world
+
+test "a house on a slope keeps its floor above the ground at every corner" {
+    let g = freeski.Game.new()
+    let hut = g.scenery.hut
+    let h = House { at: hut, ahead: freeski.space.v3(1.0, 0.0, 0.0), long: 9.0, wide: 6.0, wall: 2.8, roof: 2.0, ink: rgb(0xb3282d), trim: rgb(0xe9e6df), boards: 0.2 }.settled(g.mountain)
+    for (x, y) in [(-3.0f32, -4.5f32), (3.0, -4.5), (3.0, 4.5), (-3.0, 4.5)] {
+        let p = h.place(x, y, 0.0)
+        assert g.mountain.height(p.x, p.y) - p.z < 0.36
+    }
+}
+
+test "ropes stay wide enough to see and fade with distance instead" {
+    let cam = freeski.mesh.Camera.look(freeski.space.V3 {}, freeski.space.v3(0.0, 1.0, 0.0), 1200.0, 750.0)
+    let m = freeski.mesh.Mesh.new(cam)
+    let before: f32 = 1.1
+    for k in 1..20u64 {
+        let away = k.to_f32() * 45.0
+        let (half, ink) = strand(m, freeski.space.v3(0.0, away, 0.0), 0.028, rgb(0x3c434f), 1000.0)
+        assert half * cam.focal / away > 1.3
+        assert ink.a < before && ink.a > 0.0
+        before = ink.a
+    }
+}
+
+test "the sky stands still while the camera moves over the ground" {
+    let still = sky_from(freeski.space.V3 {})
+    let moved = sky_from(freeski.space.v3(40.0, -25.0, 6.0))
+    assert still.len() == moved.len()
+    assert still.len() > 200
+    for i in 0..still.len() {
+        let (a, b) = (still[i].a.to_array(), moved[i].a.to_array())
+        assert std.f32.abs(a[0] - b[0]) < 0.5 && std.f32.abs(a[1] - b[1]) < 0.5
+    }
+}
+
+fn sky_from(eye: freeski.space.V3) -> Vec<ui.engine.TriInst> {
+    let m = freeski.mesh.Mesh.new(freeski.mesh.Camera.look(eye, eye.add(freeski.space.v3(0.3, 1.0, 0.1)), 1200.0, 750.0))
+    freeski.sky.paint(mut m)
+    m.sorted()
+}

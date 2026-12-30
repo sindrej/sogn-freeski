@@ -1,0 +1,72 @@
+namespace freeski.ride
+
+test "the cliff band below the plateau stands as steep as it was measured" {
+    let t = freeski.terrain.load()
+    assert t.ground(2551.0, 2090.0) - t.ground(2551.0, 2030.0) > 60.0
+    assert std.f32.abs(t.ground(2551.0, 2061.0) - 735.0) < 5.0
+    let bare: u64 = 0
+    for k in 0..100u64 {
+        let most: f32 = 0.0
+        for j in 0..60u64 { most = std.f32.max(most, t.rock_at(2050.0 + k.to_f32() * 10.0, 1900.0 + j.to_f32() * 4.0)) }
+        if most > 0.5 { bare += 1 }
+    }
+    assert bare > 75
+}
+
+test "pistes are free of rock and smooth" {
+    let t = freeski.terrain.load()
+    for (x, y) in freeski.data.RUN_POINTS {
+        if !freeski.terrain.inside(x, y) { continue }
+        assert t.rock_at(x, y) < 0.1
+        let bend = t.ground(x + 3.0, y) + t.ground(x - 3.0, y) - 2.0 * t.ground(x, y)
+        assert std.f32.abs(bend) < 1.0
+    }
+}
+
+test "a skier can drop a real cliff and ride away" {
+    let t = freeski.terrain.load()
+    let best: f32 = 0.0
+    for k in 0..40u64 {
+        let (x, y) = t.clear_spot(2050.0 + k.to_f32() * 25.0, 2150.0)
+        let r = Ride.new(t, x, y, std.f32.PI)
+        let (was, from) = (false, 0.0f32)
+        for _ in 0..2400u64 {
+            r.step(t, Controls {}, Gear {})
+            if r.airborne && !was { from = r.pos.z }
+            if was && !r.airborne && r.crash_left <= 0.0 { best = std.f32.max(best, from - r.pos.z) }
+            was = r.airborne && r.crash_left <= 0.0
+        }
+    }
+    assert best > 8.0 && best < 14.0
+}
+
+/// Time left on the snow after hitting it square on at 10 metres a second.
+fn slammed(t: freeski.terrain.Terrain, x: f32, y: f32) -> f32 {
+    let at = t.at(x, y).add(freeski.space.v3(0.0, 0.0, 0.05))
+    let r = Ride { pos: at, vel: t.normal(x, y).times(-10.0), airborne: true, air_time: 1.0 }
+    r.step(t, Controls {}, Gear {})
+    r.crash_left
+}
+
+test "loose snow softens a drop that a groomed piste does not" {
+    let t = freeski.terrain.load()
+    let (px, py, _) = freeski.park.start()
+    assert slammed(t, px, py) > 0.0
+    let (x, y) = t.clear_spot(2550.0, 1980.0)
+    assert t.groom_at(x, y) < 0.01
+    assert slammed(t, x, y) <= 0.0
+}
+
+test "scraping over rock is no crash but slamming into it is" {
+    let t = freeski.terrain.load()
+    for j in 0..60u64 {
+        let y = 1950.0 + j.to_f32() * 3.0
+        if t.rock_at(2550.0, y) < 0.8 { continue }
+        assert slammed(t, 2550.0, y) > 0.0
+        let r = Ride { pos: t.at(2550.0, y), vel: t.normal(2550.0, y).times(-2.0), airborne: true }
+        r.step(t, Controls {}, Gear {})
+        assert r.crash_left <= 0.0
+        return
+    }
+    assert false
+}

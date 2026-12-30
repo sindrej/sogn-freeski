@@ -1,0 +1,956 @@
+/// Lifts, buildings and piste markers.
+namespace freeski.world
+
+const LIFT_SPEED: f32 = 3.2
+const HANGER_GAP: f32 = 14.0
+const UP: freeski.space.V3 = freeski.space.V3 { x: 0.0, y: 0.0, z: 1.0 }
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+fn high(z: f32) -> freeski.space.V3 { freeski.space.v3(0.0, 0.0, z) }
+
+pub fn paint(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, s: freeski.scenery.Scenery, seconds: f32) {
+    for lift in s.lifts { paint_lift(mut m, t, lift, seconds) }
+    for pole in s.poles { paint_pole(mut m, t, pole) }
+    paint_base(mut m, t)
+    if m.cam.sees(s.hut, 12.0) && s.hut.sub(m.cam.eye).length() < 1500.0 { paint_hut(mut m, t, s.hut) }
+}
+
+/// A flat strip that always turns its broad side to the camera.
+pub fn beam(mut m: freeski.mesh.Mesh, a: freeski.space.V3, b: freeski.space.V3, width: f32, ink: ui.Color, lift: f32) {
+    let wide = b.sub(a).cross(m.cam.eye.sub(a)).unit().times(width * 0.5)
+    m.quad(a.sub(wide), a.add(wide), b.add(wide), b.sub(wide), ink, lift)
+}
+
+fn distance(m: freeski.mesh.Mesh, p: freeski.space.V3) -> f32 { p.sub(m.cam.eye).length() }
+
+fn paint_lift(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, lift: freeski.scenery.Lift, seconds: f32) {
+    let along = lift.top.sub(lift.bottom)
+    for i in 0..lift.masts.len() {
+        let top = lift.masts[i]
+        let away = distance(m, top)
+        if away >= 1100.0 || !m.cam.sees(top, 12.0) { continue }
+        if away < 90.0 { freeski.forest.cast(mut m, t, t.at(top.x, top.y), top.z - t.height(top.x, top.y), 0.4, 0.4 * (1.0 - away / 90.0)) }
+        match lift.kind {
+            .Plain => paint_mast(mut m, t, top, lift.across(), away)
+            .Poma => freeski.poma.paint_mast(mut m, t, lift, i, away)
+            .TBar => freeski.tbar.paint_mast(mut m, t, lift, i, away)
+        }
+    }
+    for side in [-1.0f32, 1.0] {
+        let owed: f32 = 0.0
+        let moved = seconds * LIFT_SPEED * side
+        let turns = std.f32.floor(moved / HANGER_GAP)
+        let start = moved - turns * HANGER_GAP
+        for i in 1..lift.masts.len() {
+            let (a, b) = (lift.rope(i - 1, side), lift.rope(i, side))
+            let span = b.sub(a).length()
+            paint_rope(mut m, a, b, 0.028, 1000.0)
+            if distance(m, a.toward(b, 0.5)) < 200.0 + span * 0.5 {
+                let d = start - owed
+                while d < 0.0 { d += HANGER_GAP }
+                while d < span {
+                    let number = std.f32.round((owed + d - start) / HANGER_GAP) - turns
+                    paint_hanger(mut m, t, lift, freeski.scenery.sagging(a, b, d / span), along.unit(), side, number.to_i64())
+                    d += HANGER_GAP
+                }
+            }
+            owed += span
+            if !(lift.kind is .Plain) && i > 1 && i + 1 < lift.masts.len() {
+                let off = lift.across().unit().times(side * 0.65).add(high(0.12))
+                paint_rope(mut m, lift.masts[i - 1].add(off), lift.masts[i].add(off), 0.014, 450.0)
+            }
+        }
+    }
+    paint_station(mut m, t, lift.bottom, along, lift.gauge())
+    paint_station(mut m, t, lift.top, along, lift.gauge())
+}
+
+/// A thin line that never shrinks below what the screen can show: it fades with distance instead.
+pub fn cord(mut m: freeski.mesh.Mesh, a: freeski.space.V3, b: freeski.space.V3, width: f32, ink: ui.Color, lift: f32, reach: f32) {
+    let wide = b.sub(a).cross(m.cam.eye.sub(a)).unit()
+    let ((ra, ia), (rb, ib)) = (strand(m, a, width, ink, reach), strand(m, b, width, ink, reach))
+    if ia.a + ib.a < 0.02 { return }
+    let depth = m.depth(a.toward(b, 0.5), lift)
+    for side in [wide, wide.times(-1.0)] {
+        let (p, q) = (a.add(side.times(ra)), b.add(side.times(rb)))
+        m.facet(a, b, q, ia, ib, ib.with_alpha(0.0), depth)
+        m.facet(a, q, p, ia, ib.with_alpha(0.0), ia.with_alpha(0.0), depth)
+    }
+}
+
+/// Half the drawn width of a cord at `p`, soft edges included, and its colour there.
+fn strand(m: freeski.mesh.Mesh, p: freeski.space.V3, width: f32, ink: ui.Color, reach: f32) -> (f32, ui.Color) {
+    let away = distance(m, p)
+    let least = away * 1.35 / m.cam.focal
+    let solid = std.f32.min(width * 0.75 / least, 1.0)
+    let left = std.f32.clamp((reach - away) / (reach * 0.5), 0.0, 1.0)
+    (std.f32.max(width * 0.75, least), freeski.scene.aired(ink, away).with_alpha(std.f32.pow(solid, 0.4) * left))
+}
+
+/// A rope drawn within `reach` metres.
+fn paint_rope(mut m: freeski.mesh.Mesh, a: freeski.space.V3, b: freeski.space.V3, width: f32, reach: f32) {
+    let mid = a.toward(b, 0.5)
+    let span = b.sub(a).length()
+    let away = distance(m, mid)
+    if away > reach || !m.cam.sees(mid, span * 0.6) { return }
+    let parts: u64 = if away < span { 10 } else if away < 400.0 { 4 } else { 2 }
+    let from = a
+    for k in 1..=parts {
+        let to = freeski.scenery.sagging(a, b, k.to_f32() / parts.to_f32())
+        cord(mut m, from, to, width, rgb(0x3c434f), 1.0, reach)
+        from = to
+    }
+}
+
+fn paint_mast(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, top: freeski.space.V3, across: freeski.space.V3, away: f32) {
+    let steel = freeski.scene.aired(rgb(0x7c8794), away)
+    let foot = t.at(top.x, top.y)
+    let arm = across.times(1.35)
+    if away < 160.0 {
+        freeski.rig.post(mut m, foot, top, 0.24, 0.16, steel, 10)
+        freeski.rig.bar(mut m, top.sub(arm), top.add(arm), 0.09, steel, true)
+        m.limb(foot, foot.add(high(1.8)), 0.4, 0.42, rgb(0xd9ab2a), 1.2)
+        freeski.rig.mound(mut m, t, foot, 0.42, 0.3)
+        return
+    }
+    let width = std.f32.max(0.4, away * 0.0014)
+    beam(mut m, foot, top, width, steel, 1.0)
+    beam(mut m, top.sub(arm), top.add(arm), width * 0.6, steel, 1.0)
+}
+
+/// One hanger on a rope: some of those on the way up are pulled out by a skier.
+fn paint_hanger(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, lift: freeski.scenery.Lift, rope: freeski.space.V3, along: freeski.space.V3, side: f32, number: i64) {
+    if distance(m, rope) > 200.0 || !m.cam.sees(rope, 9.0) { return }
+    let out = lift.across().unit().times(side)
+    if side < 0.0 || freeski.terrain.noise(number, 11, 41) >= 0.45 {
+        match lift.kind {
+            .Plain => {
+                let plate = rope.add(high(-3.1))
+                cord(mut m, rope, plate, 0.05, rgb(0x4a5260), 1.0, 260.0)
+                beam(mut m, plate.sub(m.cam.right.times(0.2)), plate.add(m.cam.right.times(0.2)), 0.12, rgb(0xd8322a), 1.0)
+            }
+            .Poma => freeski.poma.paint_free(mut m, rope, along)
+            .TBar => freeski.tbar.paint_free(mut m, rope, out)
+        }
+        return
+    }
+    let back = along.times(if lift.kind is .TBar { 6.0 } else { 3.4 })
+    let foot = t.at(rope.x - back.x, rope.y - back.y)
+    let seat = foot.add(high(0.85)).sub(along.times(0.2))
+    match lift.kind {
+        .Plain => cord(mut m, rope, seat, 0.05, rgb(0x4a5260), 1.0, 260.0)
+        .Poma => freeski.poma.paint_pulled(mut m, rope, seat)
+        .TBar => {
+            freeski.tbar.paint_pulled(mut m, rope, seat.sub(along.times(0.05)), out)
+            let alone = freeski.terrain.noise(number, 13, 43) < 0.3
+            for place in [-1.0f32, 1.0] {
+                if alone && place > 0.0 { continue }
+                let p = foot.add(out.times(place * 0.33))
+                paint_rider(mut m, t, t.at(p.x, p.y), along, number * 2 + if place > 0.0 { 1 } else { 0 }, place * 0.27)
+            }
+            return
+        }
+    }
+    paint_rider(mut m, t, foot, along, number, 0.0)
+}
+
+/// A rider leaning back against the bar. One hand holds the hanger, `hold` metres to the right, and the other
+/// lets the poles trail.
+fn paint_rider(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, foot: freeski.space.V3, along: freeski.space.V3, number: i64, hold: f32) {
+    let away = distance(m, foot)
+    let coats: [u32; 6] = [0xb8463a, 0x35689e, 0x43885f, 0xcf9c3a, 0x71528f, 0x2f384b]
+    let coat = freeski.scene.aired(rgb(coats[(freeski.terrain.noise(number, 12, 42) * 5.99).to_u64()]), away)
+    let hat = freeski.scene.aired(rgb(coats[(freeski.terrain.noise(number, 14, 44) * 5.99).to_u64()]), away)
+    let trousers = freeski.scene.aired(rgb(if freeski.terrain.noise(number, 15, 45) < 0.6 { 0x2a2f3b } else { 0x4c4a48 }), away)
+    let dark = freeski.scene.aired(rgb(0x20242e), away)
+    let ahead = flat(along)
+    let aside = ahead.cross(UP)
+    let s = Spot { foot, aside, ahead }
+    let sides: u64 = if away < 28.0 { 8 } else if away < 70.0 { 6 } else { 4 }
+    let depth = m.depth(s.at(0.0, 0.0, 1.0), 1.05)
+    if away < 60.0 { freeski.forest.cast(mut m, t, foot, 1.7, 0.3, 0.32 * (1.0 - away / 60.0)) }
+    for side in [-1.0f32, 1.0] {
+        let ski = foot.add(aside.times(side * 0.11)).add(high(0.06))
+        let half = aside.times(0.05)
+        let (tail, bow, tip) = (ski.sub(along.times(0.85)), ski.add(along.times(0.72)), ski.add(along.times(0.92)).add(high(0.11)))
+        m.quad(tail.sub(half), tail.add(half), bow.add(half), bow.sub(half), dark, 1.0)
+        if away < 70.0 { m.tri(bow.sub(half), bow.add(half), tip, dark, dark, dark, 1.0) }
+    }
+    if away > 70.0 {
+        upright(mut m, s, [(0.0, 0.05, 0.13, 0.1), (0.04, 0.5, 0.16, 0.11), (-0.1, 0.92, 0.17, 0.13)], trousers, sides, depth)
+    } else {
+        for side in [-1.0f32, 1.0] {
+            let leg = Spot { foot: foot.add(aside.times(side * 0.11)), aside, ahead }
+            upright(mut m, leg, [(0.05, 0.05, 0.065, 0.13), (0.01, 0.17, 0.07, 0.09), (0.02, 0.33, 0.075, 0.085)], dark, sides, depth)
+            upright(mut m, leg, [(0.02, 0.3, 0.085, 0.09), (0.09, 0.53, 0.08, 0.085), (-0.02, 0.75, 0.092, 0.105), (-0.11, 0.95, 0.1, 0.12)], trousers, sides, depth)
+        }
+    }
+    upright(mut m, s, [(-0.12, 0.78, 0.17, 0.13), (-0.14, 0.98, 0.17, 0.13), (-0.16, 1.2, 0.195, 0.14), (-0.15, 1.38, 0.18, 0.12), (-0.13, 1.47, 0.09, 0.08), (-0.12, 1.53, 0.06, 0.06)], coat, sides, depth)
+    if away < 110.0 {
+        let grip = if hold == 0.0 { if number % 2 == 0 { 1.0f32 } else { -1.0 } } else if hold > 0.0 { 1.0 } else { -1.0 }
+        freeski.rig.sleeve(mut m, [(s.at(-grip * 0.18, -0.15, 1.41), 0.065), (s.at(-grip * 0.27, -0.2, 1.15), 0.055), (s.at(-grip * 0.26, 0.0, 0.95), 0.045)], ahead, coat, sides, depth)
+        freeski.rig.sleeve(mut m, [(s.at(grip * 0.18, -0.15, 1.41), 0.065), (s.at(grip * 0.24, 0.07, 1.18), 0.055), (s.at(hold, 0.32, 1.28), 0.045)], UP.sub(ahead), coat, sides, depth)
+        for spread in [0.0f32, 0.09] {
+            cord(mut m, s.at(-grip * 0.27, 0.1, 1.02), s.at(-grip * (0.29 + spread), -0.95 - spread, 0.1), 0.022, dark, 1.1, 130.0)
+        }
+        if away < 45.0 {
+            let hands: [(f32, f32, f32); 2] = [(-grip * 0.26, 0.02, 0.94), (hold, 0.34, 1.29)]
+            for (x, y, z) in hands {
+                let hand = s.at(x, y, z)
+                upright(mut m, Spot { foot: hand, aside, ahead }, [(0.0, -0.06, 0.02, 0.02), (0.0, 0.0, 0.055, 0.055), (0.0, 0.06, 0.02, 0.02)], dark, 6, depth)
+            }
+        }
+    }
+    let skin = freeski.scene.aired(rgb(0xd3a68a), away)
+    upright(mut m, s, [(-0.08, 1.5, 0.04, 0.05), (-0.07, 1.545, 0.075, 0.09), (-0.07, 1.62, 0.088, 0.105)], skin, sides, depth)
+    upright(mut m, s, [(-0.075, 1.61, 0.094, 0.113), (-0.08, 1.655, 0.1, 0.118)], dark, sides, depth)
+    upright(mut m, s, [(-0.08, 1.65, 0.107, 0.125), (-0.09, 1.71, 0.104, 0.12), (-0.09, 1.765, 0.075, 0.085), (-0.09, 1.785, 0.01, 0.01)], hat, sides, depth)
+}
+
+/// A smooth upright shape from rows of distance ahead, height, half-width and half-depth.
+fn upright(mut m: freeski.mesh.Mesh, s: Spot, rows: [(f32, f32, f32, f32)], ink: ui.Color, sides: u64, depth: f32) {
+    let rings: Vec<freeski.rig.Ring> = Vec.with_capacity(rows.len())
+    for (y, z, wide, deep) in rows {
+        rings.push(freeski.rig.Ring { at: s.at(0.0, y, z), u: s.aside.times(wide), v: s.ahead.times(deep), ink })
+    }
+    freeski.rig.loft(mut m, rings, sides, depth)
+}
+
+/// Metres to the side of, ahead of and above a place.
+@derive(Copy)
+struct Spot { foot: freeski.space.V3, aside: freeski.space.V3, ahead: freeski.space.V3 }
+
+fn Spot.at(s: Spot, x: f32, y: f32, z: f32) -> freeski.space.V3 { s.foot.add(s.aside.times(x)).add(s.ahead.times(y)).add(high(z)) }
+
+/// A gabled house: `ahead` runs along the ridge. `boards` is the width of its cladding boards, and `chimney`
+/// says how far along the ridge from the middle one stands.
+struct House {
+    at: freeski.space.V3
+    ahead: freeski.space.V3
+    long: f32
+    wide: f32
+    wall: f32
+    roof: f32
+    ink: ui.Color
+    trim: ui.Color
+    boards: f32
+    chimney: Option<f32> = .None
+}
+
+/// How far the roof reaches beyond the walls.
+const EAVE: f32 = 0.55
+const SLAB: f32 = 0.16
+const SNOW_DEPTH: f32 = 0.42
+
+/// A place `out` to the right of the ridge, `along` it and `z` above the floor.
+fn House.place(h: House, out: f32, along: f32, z: f32) -> freeski.space.V3 {
+    h.at.add(h.ahead.cross(UP).times(out)).add(h.ahead.times(along)).add(high(z))
+}
+
+/// The height of the roof boards `out` metres from the ridge line.
+fn House.pitch(h: House, out: f32) -> f32 { h.wall + h.roof * (1.0 - std.f32.abs(out) * 2.0 / h.wide) }
+
+/// Four corners drawn as one part at `depth`, each with its own colour.
+fn sheet(mut m: freeski.mesh.Mesh, at: [freeski.space.V3; 4], inks: [ui.Color; 4], depth: f32) {
+    m.facet(at[0], at[1], at[2], inks[0], inks[1], inks[2], depth)
+    m.facet(at[0], at[2], at[3], inks[0], inks[2], inks[3], depth)
+}
+
+fn plain(ink: ui.Color) -> [ui.Color; 4] { [ink, ink, ink, ink] }
+
+/// The house with its floor above the highest ground under it, less a little that the snow covers.
+fn House.settled(h: House, t: freeski.terrain.Terrain) -> House {
+    let top = h.at.z
+    for (x, y) in [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+        let p = h.place(h.wide * x, h.long * y, 0.0)
+        top = std.f32.max(top, t.height(p.x, p.y) - 0.35)
+    }
+    House { at: freeski.space.v3(h.at.x, h.at.y, top), ..h }
+}
+
+/// Draws the house bay by bay along the ridge, so that things beside a long wall sort correctly against it.
+fn paint_house(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, house: House) {
+    let away = distance(m, house.at)
+    if !m.cam.sees(house.at, house.long + house.wall + house.roof) { return }
+    let h = house.settled(t)
+    if away < 450.0 { shade_ground(mut m, t, h) }
+    let bays = std.num.max<u64>((h.long / 3.4).to_u64(), 1)
+    for k in 0..bays { paint_bay(mut m, t, h, k, bays, away) }
+}
+
+/// The sorting depth of the part of a house between `from` and `to` along its ridge.
+fn house_depth(m: freeski.mesh.Mesh, h: House, from: f32, to: f32) -> f32 {
+    let q = m.cam.eye.sub(h.at)
+    let out = std.f32.clamp(q.dot(h.ahead.cross(UP)), -h.wide * 0.5, h.wide * 0.5)
+    m.depth(h.place(out, std.f32.clamp(q.dot(h.ahead), from, to), std.f32.clamp(q.z, 0.0, h.wall)), 0.6)
+}
+
+fn paint_bay(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, h: House, k: u64, bays: u64, away: f32) {
+    let step = h.long / bays.to_f32()
+    let (from, to) = (k.to_f32() * step - h.long * 0.5, (k.to_f32() + 1.0) * step - h.long * 0.5)
+    let depth = house_depth(m, h, from, to)
+    let q = m.cam.eye.sub(h.at)
+    let (eye_out, eye_along) = (q.dot(h.ahead.cross(UP)), q.dot(h.ahead))
+    let (first, last) = (k == 0, k + 1 == bays)
+    let half = h.wide * 0.5
+    let (low, up) = (if first { from - EAVE } else { from }, if last { to + EAVE } else { to })
+    let soffit = freeski.scene.aired(freeski.mesh.tint(h.trim, rgb(0x2a2624), 0.75), away)
+    for side in [-1.0f32, 1.0] {
+        let edge = side * (half + EAVE)
+        if q.z < h.pitch(eye_out * side) {
+            sheet(mut m, [h.place(edge, low, h.pitch(edge)), h.place(edge, up, h.pitch(edge)), h.place(0.0, up, h.pitch(0.0)), h.place(0.0, low, h.pitch(0.0))], plain(soffit), depth)
+        }
+    }
+    for side in [-1.0f32, 1.0] {
+        if eye_out * side <= half { continue }
+        let n = h.ahead.cross(UP).times(side)
+        paint_wall(mut m, t, h, h.edge(side * half, from, if first { -1.0 } else { 0.0 }), h.edge(side * half, to, if last { 1.0 } else { 0.0 }), n, depth, away)
+        let c = h.place(side * half, (from + to) * 0.5, 1.05)
+        paint_window(mut m, Opening { at: c, along: h.ahead, n, half: 0.62, tall: 1.15, trim: h.trim }, depth, away)
+    }
+    for (here, side) in [(first, -1.0f32), (last, 1.0)] {
+        if here && eye_along * side > h.long * 0.5 { paint_gable(mut m, t, h, side, depth, away) }
+    }
+    // The banks come after every wall because they reach round the corners.
+    for side in [-1.0f32, 1.0] {
+        if eye_out * side <= half { continue }
+        paint_bank(mut m, t, h.edge(side * half, from, if first { -1.0 } else { 0.0 }), h.edge(side * half, to, if last { 1.0 } else { 0.0 }), h.ahead.cross(UP).times(side), depth, away)
+    }
+    for (here, side) in [(first, -1.0f32), (last, 1.0)] {
+        if !here || eye_along * side <= h.long * 0.5 { continue }
+        for wing in [-1.0f32, 1.0] { paint_bank(mut m, t, h.gable_corner(side, wing), h.gable_middle(side), h.ahead.times(side), depth, away) }
+        paint_step(mut m, t, h, side, depth, away)
+    }
+    paint_roof(mut m, h, k, bays, depth, away)
+    if h.chimney is .Some(along) && along >= from && along < to { paint_chimney(mut m, h, along, depth, away) }
+}
+
+/// The upright line where a stretch of wall ends. `out` is where the snow there slides towards.
+@derive(Copy)
+struct Edge { at: freeski.space.V3, top: f32, out: freeski.space.V3, bank: f32 }
+
+/// The end of a stretch of side wall; `turn` is -1 or 1 at a corner of the house and 0 between two bays.
+fn House.edge(h: House, out: f32, along: f32, turn: f32) -> Edge {
+    let side = h.ahead.cross(UP).times(if out < 0.0 { -1.0 } else { 1.0 })
+    Edge { at: h.place(out, along, 0.0), top: h.wall, out: side.add(h.ahead.times(turn)), bank: 1.0 }
+}
+
+fn House.gable_corner(h: House, side: f32, wing: f32) -> Edge { h.edge(wing * h.wide * 0.5, side * h.long * 0.5, side) }
+
+/// The middle of an end wall, where the way to the door is kept clear of snow.
+fn House.gable_middle(h: House, side: f32) -> Edge {
+    Edge { at: h.place(0.0, side * h.long * 0.5, 0.0), top: h.wall + h.roof, out: h.ahead.times(side), bank: 0.12 }
+}
+
+/// Height of the snow that has drifted against a wall at a place.
+fn drifted(at: freeski.space.V3) -> f32 { 0.22 + 0.55 * freeski.scene.drift(at.x, at.y, 1.7, 71) }
+
+/// One stretch of boarded wall from edge `a` to edge `b`, standing on the ground.
+fn paint_wall(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, h: House, a: Edge, b: Edge, n: freeski.space.V3, depth: f32, away: f32) {
+    let lit = freeski.scene.aired(freeski.mesh.shade(h.ink, n), away)
+    let glow = freeski.mesh.tint(lit, freeski.rig.snow(n), 0.07)
+    let dim = freeski.mesh.tint(lit, rgb(0x14161c), 0.55)
+    let long = b.at.sub(a.at).length()
+    let parts: u64 = 2
+    for k in 0..parts {
+        let (f, g) = (k.to_f32() / parts.to_f32(), (k.to_f32() + 1.0) / parts.to_f32())
+        let (p, q) = (a.at.toward(b.at, f), a.at.toward(b.at, g))
+        let (tp, tq) = (p.add(high(a.top + (b.top - a.top) * f)), q.add(high(a.top + (b.top - a.top) * g)))
+        let (sp, sq) = (tp.sub(high(0.85)), tq.sub(high(0.85)))
+        let (fp, fq) = (t.at(p.x, p.y), t.at(q.x, q.y))
+        sheet(mut m, [fp, fq, sq, sp], [glow, glow, lit, lit], depth)
+        sheet(mut m, [sp, sq, tq, tp], [lit, lit, dim, dim], depth)
+    }
+    if away < 75.0 {
+        let count = (long / h.boards).to_u64()
+        let ink = rgb(0x14100e).with_alpha(0.42 * (1.0 - away / 75.0))
+        let half = b.at.sub(a.at).unit().times(std.f32.max(0.012, away * 0.0008))
+        for k in 1..count {
+            let f = k.to_f32() / count.to_f32()
+            let p = a.at.toward(b.at, f)
+            let up = high(a.top + (b.top - a.top) * f)
+            let foot = freeski.space.v3(p.x, p.y, t.height(p.x, p.y))
+            sheet(mut m, [foot.sub(half), foot.add(half), p.add(half).add(up), p.sub(half).add(up)], plain(ink), depth)
+        }
+    }
+    if away > 200.0 { return }
+    let board = freeski.scene.aired(freeski.mesh.shade(h.trim, n), away)
+    for (edge, inward) in [(a, b.at.sub(a.at).unit()), (b, a.at.sub(b.at).unit())] {
+        if edge.out == n { continue }
+        let (low, up) = (t.at(edge.at.x, edge.at.y), edge.at.add(high(edge.top)))
+        let wide = inward.times(0.16)
+        sheet(mut m, [low, low.add(wide), up.add(wide), up], [board, board, freeski.mesh.tint(board, dim, 0.7), freeski.mesh.tint(board, dim, 0.7)], depth)
+    }
+}
+
+/// Snow banked against the wall from edge `a` to edge `b`.
+fn paint_bank(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, a: Edge, b: Edge, n: freeski.space.V3, depth: f32, away: f32) {
+    if away > 500.0 { return }
+    let parts: u64 = 2
+    let shaded: f32 = if n.dot(freeski.mesh.sun()) < 0.0 { 0.4 } else { 0.0 }
+    let blue = freeski.scene.aired(rgb(0x4a689a), away)
+    for k in 0..parts {
+        let (f, g) = (k.to_f32() / parts.to_f32(), (k.to_f32() + 1.0) / parts.to_f32())
+        let (p, q) = (bank_at(t, a, b, n, f), bank_at(t, a, b, n, g))
+        let crest = freeski.mesh.tint(freeski.scene.aired(freeski.rig.snow(n.times(0.35).add(UP).unit()), away), blue, shaded)
+        let slope = freeski.mesh.tint(freeski.scene.aired(freeski.rig.snow(n.times(0.6).add(UP).unit()), away), blue, shaded)
+        let (ip, iq) = (freeski.mesh.tint(ground_ink(t, p[2], away), blue, shaded), freeski.mesh.tint(ground_ink(t, q[2], away), blue, shaded))
+        sheet(mut m, [p[0], q[0], q[1], p[1]], [crest, crest, slope, slope], depth)
+        sheet(mut m, [p[1], q[1], q[2], p[2]], [slope, slope, iq, ip], depth)
+        sheet(mut m, [p[2], q[2], q[3], p[3]], [ip, iq, iq.with_alpha(0.0), ip.with_alpha(0.0)], depth)
+    }
+}
+
+/// The colour the ground has at a place, for things that melt into it.
+fn ground_ink(t: freeski.terrain.Terrain, at: freeski.space.V3, away: f32) -> ui.Color {
+    freeski.scene.aired(freeski.scene.snow_ink(at, t.normal(at.x, at.y), t.piste_at(at.x, at.y), away), away)
+}
+
+/// The snow against a wall from its crest to where it melts into the ground, the fraction `f` from `a` to `b`.
+fn bank_at(t: freeski.terrain.Terrain, a: Edge, b: Edge, n: freeski.space.V3, f: f32) -> [freeski.space.V3; 4] {
+    let p = a.at.toward(b.at, f)
+    let out = if f <= 0.0 { a.out } else if f >= 1.0 { b.out } else { n }
+    let tall = drifted(p) * (a.bank + (b.bank - a.bank) * f)
+    let (mid, foot, end) = (p.add(out.times(0.4)), p.add(out.times(1.1)), p.add(out.times(2.0)))
+    [
+        freeski.space.v3(p.x + n.x * 0.03, p.y + n.y * 0.03, t.height(p.x, p.y) + tall)
+        freeski.space.v3(mid.x, mid.y, t.height(mid.x, mid.y) + tall * 0.6)
+        t.at(foot.x, foot.y)
+        t.at(end.x, end.y)
+    ]
+}
+
+/// The end wall under the ridge, with a door and a small window above it.
+fn paint_gable(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, h: House, side: f32, depth: f32, away: f32) {
+    let n = h.ahead.times(side)
+    let along = side * h.long * 0.5
+    let right = h.ahead.cross(UP)
+    for wing in [-1.0f32, 1.0] { paint_wall(mut m, t, h, h.gable_corner(side, wing), h.gable_middle(side), n, depth, away) }
+    let door = Opening { at: h.place(0.0, along, 0.02), along: right, n, half: 0.5, tall: 2.05, trim: h.trim }
+    paint_door(mut m, door, depth, away)
+    if h.roof > 2.5 { paint_window(mut m, Opening { at: h.place(0.0, along, h.wall + 0.1), half: 0.45, tall: 0.8, ..door }, depth, away) }
+    if h.wide > 7.0 {
+        for wing in [-1.0f32, 1.0] { paint_window(mut m, Opening { at: h.place(wing * h.wide * 0.3, along, 1.05), half: 0.62, tall: 1.15, ..door }, depth, away) }
+    }
+}
+
+/// The step up to the door in an end wall.
+fn paint_step(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, h: House, side: f32, depth: f32, away: f32) {
+    if away > 140.0 { return }
+    let p = h.place(0.0, side * (h.long * 0.5 + 0.45), 0.0)
+    let ground = t.height(p.x, p.y) - 0.05
+    let tall = std.f32.max(p.z - ground, 0.12)
+    block(mut m, freeski.space.v3(p.x, p.y, ground), h.ahead.times(0.42), h.ahead.cross(UP).times(0.65), tall, freeski.scene.aired(rgb(0x6f675e), away), depth)
+    let (f, r, top) = (h.ahead.times(0.42), h.ahead.cross(UP).times(0.65), freeski.space.v3(p.x, p.y, ground + tall + 0.02))
+    if m.cam.eye.z > top.z { sheet(mut m, [top.sub(f).sub(r), top.add(f).sub(r), top.add(f).add(r), top.sub(f).add(r)], plain(freeski.scene.aired(freeski.rig.snow(h.ahead.times(side).add(UP).unit()), away)), depth) }
+}
+
+/// A framed hole in a wall facing `n`: the middle of its lower edge, half its width along the wall and its height.
+@derive(Copy)
+struct Opening { at: freeski.space.V3, along: freeski.space.V3, n: freeski.space.V3, half: f32, tall: f32, trim: ui.Color }
+
+/// The corners of a rectangle on the opening, from `x0`, `z0` to `x1`, `z1`, standing `out` from the wall.
+fn Opening.pane(o: Opening, x0: f32, z0: f32, x1: f32, z1: f32, out: f32) -> [freeski.space.V3; 4] {
+    let p = o.at.add(o.n.times(out))
+    let (a, b) = (p.add(o.along.times(x0)), p.add(o.along.times(x1)))
+    [a.add(high(z0)), b.add(high(z0)), b.add(high(z1)), a.add(high(z1))]
+}
+
+/// A window that mirrors the sky, with a trace of lamplight low in the pane.
+fn paint_window(mut m: freeski.mesh.Mesh, o: Opening, depth: f32, away: f32) {
+    if away > 420.0 { return }
+    let frame = freeski.scene.aired(freeski.mesh.shade(o.trim, o.n.add(UP.times(0.2)).unit()), away)
+    let (w, z) = (o.half, o.tall)
+    sheet(mut m, o.pane(-w - 0.1, -0.1, w + 0.1, z + 0.1, 0.03), plain(frame), depth)
+    let (lamp, sky, dusk) = (freeski.scene.aired(rgb(0xb79a78), away), freeski.scene.aired(rgb(0x6d88a3), away), freeski.scene.aired(rgb(0x27323f), away))
+    sheet(mut m, o.pane(-w, 0.0, w, z, 0.04), [lamp, sky, dusk, dusk], depth)
+    if away > 140.0 { return }
+    for x in [-w + w * 0.667, w - w * 0.667] { sheet(mut m, o.pane(x - 0.025, 0.0, x + 0.025, z, 0.05), plain(frame), depth) }
+    sheet(mut m, o.pane(-w, z * 0.62 - 0.02, w, z * 0.62 + 0.02, 0.05), plain(frame), depth)
+    let (shade, clear) = (rgb(0x0c1018).with_alpha(0.5), rgb(0x0c1018).with_alpha(0.0))
+    sheet(mut m, o.pane(-w, z - 0.22, w, z, 0.05), [clear, clear, shade, shade], depth)
+    let (drift, crest) = (freeski.rig.snow(o.n), freeski.rig.snow(UP))
+    sheet(mut m, o.pane(-w - 0.12, -0.1, w + 0.12, 0.0, 0.1), [drift, drift, crest, crest], depth)
+    sheet(mut m, o.pane(-w, 0.0, w * 0.6, 0.1, 0.07), [crest, crest, crest.with_alpha(0.0), crest], depth)
+}
+
+fn paint_door(mut m: freeski.mesh.Mesh, o: Opening, depth: f32, away: f32) {
+    if away > 420.0 { return }
+    let frame = freeski.scene.aired(freeski.mesh.shade(o.trim, o.n), away)
+    let (w, z) = (o.half, o.tall)
+    let (leaf, shaded) = (freeski.scene.aired(freeski.mesh.shade(rgb(0x5d5349), o.n), away), freeski.scene.aired(freeski.mesh.shade(rgb(0x36302b), o.n), away))
+    sheet(mut m, o.pane(-w - 0.11, 0.0, w + 0.11, z + 0.11, 0.03), plain(frame), depth)
+    sheet(mut m, o.pane(-w, 0.0, w, z, 0.04), [leaf, leaf, shaded, shaded], depth)
+    if away > 140.0 { return }
+    sheet(mut m, o.pane(-w * 0.55, z * 0.58, w * 0.55, z * 0.88, 0.05), [rgb(0x6d88a3), rgb(0x8b9aa8), rgb(0x27323f), rgb(0x27323f)], depth)
+    sheet(mut m, o.pane(w * 0.68, z * 0.46, w * 0.84, z * 0.5, 0.06), plain(rgb(0xb9bcc0)), depth)
+}
+
+/// Points across the snow on one half of a roof: the way out from the ridge as a share of the eave with metres
+/// added, the share of the snow depth and how steeply the surface leans outwards.
+const DRAPE: [(f32, f32, f32, f32); 6] = [(1.0, 0.0, 0.0, 2.2), (1.0, 0.07, 0.4, 1.8), (1.0, -0.04, 0.8, 1.0), (1.0, -0.38, 1.0, 0.5), (0.5, 0.0, 0.94, 0.42), (0.0, 0.3, 0.86, 0.3)]
+
+/// Point `i` of 13 from eave to eave across the snow, `along` the ridge, with its colour. `swell` thins the snow at the gables.
+fn draped(h: House, i: u64, along: f32, swell: f32, end: f32, away: f32) -> (freeski.space.V3, ui.Color) {
+    let eave = h.wide * 0.5 + EAVE
+    let side: f32 = if i < 6 { -1.0 } else { 1.0 }
+    let (share, more, thick, lean) = if i == 6 { (0.0f32, 0.0f32, 0.8f32, 0.0f32) } else { DRAPE[if i < 6 { i } else { 12 - i }] }
+    let out = side * (eave * share + more)
+    let p = h.place(out, along, 0.0)
+    let uneven = 0.72 + 0.56 * freeski.scene.drift(p.x, p.y, 2.3, 72)
+    let n = h.ahead.cross(UP).times(side * lean).add(h.ahead.times(end)).add(UP).unit()
+    (p.add(high(h.pitch(std.f32.min(std.f32.abs(out), eave)) + SLAB + SNOW_DEPTH * thick * swell * uneven)), freeski.scene.aired(freeski.rig.snow(n), away))
+}
+
+fn paint_roof(mut m: freeski.mesh.Mesh, h: House, k: u64, bays: u64, depth: f32, away: f32) {
+    let step = h.long / bays.to_f32()
+    let (from, to) = (k.to_f32() * step - h.long * 0.5, (k.to_f32() + 1.0) * step - h.long * 0.5)
+    let (first, last) = (k == 0, k + 1 == bays)
+    let q = m.cam.eye.sub(h.at)
+    let (eye_out, eye_along) = (q.dot(h.ahead.cross(UP)), q.dot(h.ahead))
+    let eave = h.wide * 0.5 + EAVE
+    let rings: Vec<(f32, f32, f32)> = Vec.with_capacity(9)
+    let ends = [(0.0f32, 0.35f32, 1.1f32), (0.12, 0.8, 0.7), (0.45, 1.0, 0.1)]
+    if first { for (inset, swell, lean) in ends { rings.push((from - EAVE + inset, swell, -lean)) } } else { rings.push((from, 1.0, 0.0)) }
+    rings.push(((from + to) * 0.5, 1.0, 0.0))
+    if last { for i in 0..3u64 { rings.push((to + EAVE - ends[2 - i].0, ends[2 - i].1, ends[2 - i].2)) } } else { rings.push((to, 1.0, 0.0)) }
+    let (low, up) = (rings[0].0, rings[rings.len() - 1].0)
+    for side in [-1.0f32, 1.0] {
+        if eye_out * side <= eave { continue }
+        let ink = freeski.scene.aired(freeski.mesh.shade(h.trim, h.ahead.cross(UP).times(side)), away)
+        let z = h.pitch(eave)
+        sheet(mut m, [h.place(side * eave, low, z - 0.06), h.place(side * eave, up, z - 0.06), h.place(side * eave, up, z + SLAB), h.place(side * eave, low, z + SLAB)], plain(ink), depth)
+        if away < 45.0 { paint_icicles(mut m, h, side * eave, low, up, depth) }
+    }
+    for (here, side) in [(first, -1.0f32), (last, 1.0)] {
+        let along = side * (h.long * 0.5 + EAVE)
+        if !here || (eye_along - along) * side <= 0.0 { continue }
+        let ink = freeski.scene.aired(freeski.mesh.shade(h.trim, h.ahead.times(side)), away)
+        for wing in [-1.0f32, 1.0] {
+            sheet(mut m, [h.place(wing * eave, along, h.pitch(eave) - 0.08), h.place(0.0, along, h.pitch(0.0) - 0.08), h.place(0.0, along, h.pitch(0.0) + SLAB), h.place(wing * eave, along, h.pitch(eave) + SLAB)], plain(ink), depth)
+        }
+        let (swell, lean) = (ends[0].1, ends[0].2 * side)
+        for i in 1..13u64 {
+            let (a, ia) = draped(h, i - 1, along, swell, lean, away)
+            let (b, ib) = draped(h, i, along, swell, lean, away)
+            let (c, _) = draped(h, i, along, 0.0, lean, away)
+            let (d, _) = draped(h, i - 1, along, 0.0, lean, away)
+            sheet(mut m, [a, b, c, d], [ia, ib, ib, ia], depth)
+        }
+    }
+    for r in 1..rings.len() {
+        let ((along0, swell0, lean0), (along1, swell1, lean1)) = (rings[r - 1], rings[r])
+        let (a, ia) = draped(h, 0, along0, swell0, lean0, away)
+        let (b, ib) = draped(h, 0, along1, swell1, lean1, away)
+        for i in 1..13u64 {
+            let (d, id) = draped(h, i, along0, swell0, lean0, away)
+            let (c, ic) = draped(h, i, along1, swell1, lean1, away)
+            if b.sub(a).cross(c.sub(a)).add(c.sub(a).cross(d.sub(a))).dot(m.cam.eye.sub(a.toward(c, 0.5))) < 0.0 { sheet(mut m, [a, b, c, d], [ia, ib, ic, id], depth) }
+            a = d
+            b = c
+            ia = id
+            ib = ic
+        }
+    }
+}
+
+/// Short icicles of uneven length along an eave.
+fn paint_icicles(mut m: freeski.mesh.Mesh, h: House, out: f32, from: f32, to: f32, depth: f32) {
+    let ice = rgb(0xd3e4f2).with_alpha(0.8)
+    let half = h.ahead.times(0.025)
+    for k in 0..((to - from) / 0.42).to_u64() {
+        let along = from + (k.to_f32() + 0.5) * 0.42
+        let long = freeski.terrain.noise((along * 10.0).to_i64(), (out * 10.0).to_i64(), 73)
+        if long < 0.35 { continue }
+        let p = h.place(out, along + long * 0.2, h.pitch(out) - 0.05)
+        m.facet(p.sub(half), p.add(half), p.sub(high(long * long * 0.5)), ice, ice, ice.with_alpha(0.35), depth)
+    }
+}
+
+fn paint_chimney(mut m: freeski.mesh.Mesh, h: House, along: f32, depth: f32, away: f32) {
+    let base = h.place(0.0, along, h.wall + h.roof - 0.1)
+    let brick = freeski.scene.aired(rgb(0x75594e), away)
+    let (f, r) = (h.ahead.times(0.36), h.ahead.cross(UP).times(0.3))
+    block(mut m, base, f, r, 1.35, brick, depth)
+    block(mut m, base.add(high(1.35)), f.times(1.18), r.times(1.18), 0.12, freeski.scene.aired(rgb(0x5a5552), away), depth)
+    let lid = base.add(high(1.47))
+    let (edge, crown) = (freeski.scene.aired(freeski.rig.snow(m.cam.ahead.times(-0.7).add(UP.times(0.5)).unit()), away), freeski.scene.aired(freeski.rig.snow(UP), away))
+    let wide = m.cam.right.times(0.4)
+    sheet(mut m, [lid.sub(wide), lid.add(wide), lid.add(wide.times(0.55)).add(high(0.2)), lid.sub(wide.times(0.55)).add(high(0.2))], [edge, edge, crown, crown], depth)
+}
+
+/// A box as one part at `depth`, a little darker towards its foot.
+fn block(mut m: freeski.mesh.Mesh, at: freeski.space.V3, f: freeski.space.V3, r: freeski.space.V3, tall: f32, ink: ui.Color, depth: f32) {
+    let up = high(tall)
+    for side in [-1.0f32, 1.0] {
+        for (out, along) in [(f.times(side), r), (r.times(side), f)] {
+            let c = at.add(out)
+            if out.dot(m.cam.eye.sub(c)) < 0.0 { continue }
+            let lit = freeski.mesh.shade(ink, out.unit())
+            let low = freeski.mesh.tint(lit, rgb(0x14161c), 0.25)
+            sheet(mut m, [c.sub(along), c.add(along), c.add(along).add(up), c.sub(along).add(up)], [low, low, lit, lit], depth)
+        }
+    }
+    if m.cam.eye.z > at.z + tall { sheet(mut m, [at.sub(f).sub(r).add(up), at.add(f).sub(r).add(up), at.add(f).add(r).add(up), at.sub(f).add(r).add(up)], plain(freeski.mesh.shade(ink, UP)), depth) }
+}
+
+/// A patch of shade laid over the ground between four points, with a depth of shade at each.
+fn shade_patch(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, at: [freeski.space.V3; 4], deep: [f32; 4], step: f32) {
+    let across = std.num.max<u64>((at[1].sub(at[0]).length() / step).to_u64(), 1)
+    let down = std.num.max<u64>((at[3].sub(at[0]).length() / step).to_u64(), 1)
+    for i in 0..across {
+        for j in 0..down {
+            let (u0, u1) = (i.to_f32() / across.to_f32(), (i.to_f32() + 1.0) / across.to_f32())
+            let (v0, v1) = (j.to_f32() / down.to_f32(), (j.to_f32() + 1.0) / down.to_f32())
+            let ((a, ia), (b, ib)) = (shade_spot(t, at, deep, u0, v0), shade_spot(t, at, deep, u1, v0))
+            let ((c, ic), (d, id)) = (shade_spot(t, at, deep, u1, v1), shade_spot(t, at, deep, u0, v1))
+            m.tri(a, b, c, ia, ib, ic, 0.75)
+            m.tri(a, c, d, ia, ic, id, 0.75)
+        }
+    }
+}
+
+fn shade_spot(t: freeski.terrain.Terrain, at: [freeski.space.V3; 4], deep: [f32; 4], u: f32, v: f32) -> (freeski.space.V3, ui.Color) {
+    let p = at[0].toward(at[1], u).toward(at[3].toward(at[2], u), v)
+    let dark = (deep[0] * (1.0 - u) + deep[1] * u) * (1.0 - v) + (deep[3] * (1.0 - u) + deep[2] * u) * v
+    (t.at(p.x, p.y), rgb(0x4a689a).with_alpha(dark))
+}
+
+/// The soft shadow a house throws away from the sun.
+fn shade_ground(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, h: House) {
+    let sun = freeski.mesh.sun()
+    let sweep = freeski.space.v3(-sun.x, -sun.y, 0.0).times((h.wall + h.roof * 0.6) / sun.z)
+    let step = std.f32.max(2.4, distance(m, h.at) * 0.035)
+    let right = h.ahead.cross(UP)
+    let (x, y) = (h.wide * 0.5 + EAVE * 0.6, h.long * 0.5 + EAVE * 0.6)
+    let walls = [(right, h.ahead, x, y), (right.times(-1.0), h.ahead.times(-1.0), x, y), (h.ahead, right.times(-1.0), y, x), (h.ahead.times(-1.0), right, y, x)]
+    let (deep, tip): (f32, f32) = (0.46, 0.34)
+    for (n, along, off, half) in walls {
+        if n.dot(sweep) <= 0.0 { continue }
+        let mid = h.at.add(n.times(off))
+        let (a, b) = (mid.sub(along.times(half)), mid.add(along.times(half)))
+        let (c, d) = (b.add(sweep), a.add(sweep))
+        let rim = n.times(1.0)
+        shade_patch(mut m, t, [a, b, c, d], [deep, deep, tip, tip], step)
+        shade_patch(mut m, t, [d, c, c.add(rim), d.add(rim)], [tip, tip, 0.0, 0.0], step)
+        // Beside the shadow it fades out; where two walls meet, their rims are joined.
+        let free = if along.dot(sweep) <= 0.0 { along } else { along.times(-1.0) }
+        let (foot, end) = if along.dot(sweep) <= 0.0 { (b, c) } else { (a, d) }
+        shade_patch(mut m, t, [foot, end, end.add(free), foot.add(free)], [deep, tip, 0.0, 0.0], step)
+        let shared = if along.dot(sweep) <= 0.0 { d } else { c }
+        for (p, side) in [(end, free), (shared, free.times(-1.0))] {
+            let (o, e, g) = (t.at(p.x, p.y), t.at(p.x + rim.x, p.y + rim.y), t.at(p.x + (rim.x + side.x) * 0.7, p.y + (rim.y + side.y) * 0.7))
+            let (ink, none) = (rgb(0x4a689a).with_alpha(tip), rgb(0x4a689a).with_alpha(0.0))
+            m.tri(o, e, g, ink, none, none, 0.75)
+            let w = t.at(p.x + side.x, p.y + side.y)
+            if p == end { m.tri(o, g, w, ink, none, none, 0.75) }
+        }
+    }
+}
+
+fn flat(v: freeski.space.V3) -> freeski.space.V3 { freeski.space.v3(v.x, v.y, 0.0).unit() }
+
+/// Where the rope turns: the cabin of the lift attendant and the bull wheel.
+fn paint_station(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, at: freeski.space.V3, along: freeski.space.V3, gauge: f32) {
+    if distance(m, at) > 1500.0 { return }
+    let ahead = flat(along)
+    let aside = ahead.cross(UP).times(7.0)
+    paint_house(mut m, t, House { at: at.add(aside), ahead, long: 4.4, wide: 3.4, wall: 2.6, roof: 1.1, ink: rgb(0x8f3a2c), trim: rgb(0xd9d4c8), boards: 0.22 })
+    if distance(m, at) < 400.0 { paint_bull_wheel(mut m, at.add(high(4.2)), ahead, gauge) }
+}
+
+/// The level wheel that turns the rope: a worn yellow rim with a groove, spokes, and the drive on top.
+fn paint_bull_wheel(mut m: freeski.mesh.Mesh, hub: freeski.space.V3, ahead: freeski.space.V3, gauge: f32) {
+    let away = distance(m, hub)
+    if !m.cam.sees(hub, gauge + 2.0) { return }
+    let depth = m.depth(hub, 1.4)
+    let above = m.cam.eye.z > hub.z
+    let face = freeski.scene.aired(freeski.mesh.shade(rgb(0xc99f35), if above { UP } else { UP.times(-1.0) }), away)
+    let steel = freeski.scene.aired(rgb(0x7f878d), away)
+    let count: u64 = if away < 90.0 { 28 } else { 14 }
+    let half = std.f32.max(0.09, away * 0.0011)
+    let z = high(if above { half } else { -half })
+    let turn = std.f32.TAU / count.to_f32()
+    if away < 160.0 {
+        for k in 0..3u64 {
+            let p = freeski.space.compass(k.to_f32() * std.f32.TAU / 6.0 + 0.3).times(gauge * 0.9)
+            freeski.rig.sleeve(mut m, [(hub.sub(p), 0.05), (hub, 0.08), (hub.add(p), 0.05)], UP, steel, 6, depth)
+        }
+    }
+    // The far half of the rim shows its inside, the near half its outside.
+    for near in [false, true] {
+        for k in 0..count {
+            let (a, b) = (freeski.space.compass(k.to_f32() * turn), freeski.space.compass((k.to_f32() + 1.0) * turn))
+            let out = a.add(b).unit()
+            if (out.dot(m.cam.eye.sub(hub)) > 0.0) != near { continue }
+            let r = if near { gauge } else { gauge * 0.88 }
+            let (p, q) = (hub.add(a.times(r)), hub.add(b.times(r)))
+            let side = if near { out } else { out.times(-1.0) }
+            let ink = freeski.scene.aired(freeski.mesh.shade(freeski.mesh.tint(rgb(0xc99f35), rgb(0x8a6335), freeski.terrain.noise(k.to_i64(), 2, 74) * 0.5), side), away)
+            let groove = freeski.mesh.tint(ink, rgb(0x1c1d20), if near { 0.65 } else { 0.0 })
+            sheet(mut m, [p.sub(high(half)), q.sub(high(half)), q, p], [ink, ink, groove, groove], depth)
+            sheet(mut m, [p, q, q.add(high(half)), p.add(high(half))], [groove, groove, ink, ink], depth)
+            let (c, d) = (hub.add(a.times(gauge * 0.88)).add(z), hub.add(b.times(gauge * 0.88)).add(z))
+            sheet(mut m, [c, d, hub.add(b.times(gauge)).add(z), hub.add(a.times(gauge)).add(z)], plain(face), depth)
+        }
+    }
+    if away > 160.0 { return }
+    let aside = ahead.cross(UP)
+    upright(mut m, Spot { foot: hub, aside, ahead }, [(0.0, -0.3, 0.2, 0.2), (0.0, -0.14, 0.26, 0.26), (0.0, 0.16, 0.26, 0.26)], steel, 10, depth)
+    block(mut m, hub.add(high(0.14)), ahead.times(0.62), aside.times(0.38), 0.62, freeski.scene.aired(rgb(0x5f6b74), away), depth)
+    freeski.rig.cushion(mut m, hub.add(high(0.76)).sub(ahead.times(0.66)), hub.add(high(0.76)).add(ahead.times(0.66)), aside.times(0.42), 0.2, 1.4)
+}
+
+fn grade_ink(g: freeski.data.Grade) -> ui.Color {
+    match g { .Green => rgb(0x2f9e4f), .Blue => rgb(0x2a6fd0), .Red => rgb(0xd42f2a), .Black => rgb(0x1a1c22) }
+}
+
+/// A piste marker: a slim, slightly leaning pole with a thicker sleeve on top and a pale reflector.
+fn paint_pole(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, p: freeski.scenery.Pole) {
+    let away = distance(m, p.foot)
+    if away > 330.0 || !m.cam.sees(p.foot, 2.0) { return }
+    let ink = freeski.scene.aired(grade_ink(p.grade), away)
+    let (px, py) = (p.foot.x.to_i64(), p.foot.y.to_i64())
+    let lean = freeski.space.v3(freeski.terrain.noise(px, py, 75) - 0.5, freeski.terrain.noise(px, py, 76) - 0.5, 0.0).times(0.16)
+    let up = lean.add(UP)
+    if away > 60.0 {
+        cord(mut m, p.foot, p.foot.add(up.times(1.3)), 0.05 + away * 0.0013, grade_ink(p.grade), 0.8, 480.0)
+        cord(mut m, p.foot.add(up.times(1.25)), p.foot.add(up.times(1.75)), 0.13 + away * 0.0019, grade_ink(p.grade), 0.8, 480.0)
+        return
+    }
+    let depth = m.depth(p.foot.add(up.times(0.9)), 0.8)
+    let pale = rgb(0xe9edf0)
+    let sides: u64 = if away < 25.0 { 8 } else { 5 }
+    let parts: [(f32, f32, f32, ui.Color); 4] = [(0.0, 1.28, 0.03, freeski.mesh.tint(ink, rgb(0x2b2622), 0.12)), (1.24, 1.42, 0.056, ink), (1.42, 1.52, 0.058, pale), (1.52, 1.74, 0.056, ink)]
+    for (low, top, r, part) in parts { freeski.rig.sleeve(mut m, [(p.foot.add(up.times(low)), r), (p.foot.add(up.times(top)), r)], m.cam.right, part, sides, depth) }
+    freeski.rig.sleeve(mut m, [(p.foot.add(up.times(1.73)), 0.066), (p.foot.add(up.times(1.78)), 0.06), (p.foot.add(up.times(1.82)), 0.01)], m.cam.right, pale, sides, depth)
+    if away < 40.0 { freeski.rig.mound(mut m, t, p.foot, 0.05, 0.1) }
+}
+
+/// The Red Cross hut: a red cabin with a white cross on the gable.
+fn paint_hut(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, at: freeski.space.V3) {
+    let ahead = freeski.space.v3(1.0, 0.0, 0.0)
+    let h = House { at, ahead, long: 9.0, wide: 6.0, wall: 2.8, roof: 2.0, ink: rgb(0xb3282d), trim: rgb(0xe9e6df), boards: 0.2, chimney: .Some(-1.6) }.settled(t)
+    paint_house(mut m, t, h)
+    let away = distance(m, at)
+    if m.cam.eye.x <= at.x + h.long * 0.5 || away > 700.0 { return }
+    let cross = Opening { at: h.place(0.0, h.long * 0.5, 2.95), along: h.ahead.cross(UP), n: ahead, half: 0.0, tall: 0.0, trim: h.trim }
+    let white = freeski.scene.aired(rgb(0xf4f5f7), away)
+    let depth = house_depth(m, h, h.long * 0.17, h.long * 0.5) - 0.05
+    for (x, z) in [(0.62f32, 0.2f32), (0.2, 0.62)] { sheet(mut m, cross.pane(-x, 0.62 - z, x, 0.62 + z, 0.06), plain(white), depth) }
+}
+
+/// The valley station: service building, workshop, cars and the finish gate. The trail map shows
+/// which buildings exist and on which side of the lift, not their exact size or place.
+fn paint_base(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain) {
+    let (bx, by) = freeski.data.LIFT_POINTS[0]
+    let base = t.at(bx, by)
+    let away = distance(m, base)
+    if away > 1800.0 { return }
+    paint_house(mut m, t, House { at: t.at(bx + 8.0, by - 42.0), ahead: freeski.space.v3(0.25, 1.0, 0.0).unit(), long: 30.0, wide: 11.0, wall: 4.6, roof: 3.4, ink: rgb(0x7a4a2e), trim: rgb(0x4d3a2c), boards: 0.24, chimney: .Some(-6.0) })
+    paint_house(mut m, t, House { at: t.at(bx + 34.0, by + 52.0), ahead: freeski.space.v3(1.0, 0.2, 0.0).unit(), long: 16.0, wide: 9.0, wall: 4.2, roof: 2.0, ink: rgb(0x5a6572), trim: rgb(0xb9c0c6), boards: 0.42 })
+    if away > 650.0 { return }
+    let coats: [u32; 6] = [0xb23a30, 0x2d5f94, 0xd9dde2, 0x33373f, 0x7e8a94, 0x3d7a5a]
+    for row in 0..3i64 {
+        for k in 0..9i64 {
+            if freeski.terrain.noise(row, k, 51) > 0.78 { continue }
+            let at = t.at(bx + 44.0 + row.to_f32() * 9.0, by - 32.0 + k.to_f32() * 3.4)
+            paint_car(mut m, t, at, rgb(coats[(freeski.terrain.noise(row, k, 52) * 5.99).to_u64()]), row * 9 + k)
+        }
+    }
+    paint_gate(mut m, t, bx - 48.0, by + 20.0)
+}
+
+/// Along a car from tail to nose: metres from its middle, half its width, and the height of its sill and shoulder.
+const BODY: [(f32, f32, f32, f32); 6] = [(-2.12, 0.72, 0.46, 0.76), (-2.0, 0.83, 0.32, 0.93), (-1.15, 0.88, 0.27, 0.97), (0.85, 0.88, 0.27, 0.95), (1.72, 0.84, 0.3, 0.84), (2.1, 0.7, 0.42, 0.66)]
+
+/// A parked car with snow on its roof, and often on its bonnet too. `number` picks its shape and which way it faces.
+fn paint_car(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, at: freeski.space.V3, paint: ui.Color, number: i64) {
+    if !m.cam.sees(at, 3.0) { return }
+    let away = distance(m, at)
+    let way: f32 = if freeski.terrain.noise(number, 1, 53) < 0.5 { -1.0 } else { 1.0 }
+    let skew = (freeski.terrain.noise(number, 2, 53) - 0.5) * 0.12
+    let (nose, tail) = (t.at(at.x + way * 1.3, at.y + skew * 1.3), t.at(at.x - way * 1.3, at.y - skew * 1.3))
+    let ahead = nose.sub(tail).unit()
+    let aside = ahead.cross(UP).unit()
+    let s = Spot { foot: nose.toward(tail, 0.5), aside, ahead }
+    let depth = m.depth(at, 1.5)
+    let q = m.cam.eye.sub(s.foot)
+    let (eye_x, eye_y) = (q.dot(aside), q.dot(ahead))
+    let ink = freeski.scene.aired(paint, away)
+    let dark = freeski.scene.aired(rgb(0x15171b), away)
+    paint_under(mut m, s, depth)
+    for k in 1..BODY.len() {
+        let ((y0, w0, sill0, top0), (y1, w1, sill1, top1)) = (BODY[k - 1], BODY[k])
+        for side in [-1.0f32, 1.0] {
+            if eye_x * side <= 0.85 { continue }
+            let (up, low) = (freeski.mesh.shade(ink, aside.times(side).add(UP.times(0.55)).unit()), freeski.mesh.tint(freeski.mesh.shade(ink, aside.times(side)), dark, 0.35))
+            sheet(mut m, [s.at(side * w0, y0, sill0), s.at(side * w1, y1, sill1), s.at(side * w1, y1, top1), s.at(side * w0, y0, top0)], [low, low, up, up], depth)
+        }
+    }
+    for (end, side) in [(0u64, -1.0f32), (BODY.len() - 1, 1.0)] {
+        let (y, wide, sill, top) = BODY[end]
+        if eye_y * side <= 2.1 { continue }
+        let (up, low) = (freeski.mesh.shade(ink, ahead.times(side).add(UP.times(0.4)).unit()), freeski.mesh.tint(freeski.mesh.shade(ink, ahead.times(side)), dark, 0.5))
+        sheet(mut m, [s.at(-wide, y, sill), s.at(wide, y, sill), s.at(wide, y, top), s.at(-wide, y, top)], [low, low, up, up], depth)
+        if away > 90.0 { continue }
+        let lamp = if side < 0.0 { rgb(0x9c2a24) } else { rgb(0xdfe5ea) }
+        for x in [-1.0f32, 1.0] {
+            sheet(mut m, [s.at(x * wide * 0.96, y + side * 0.02, top - 0.17), s.at(x * wide * 0.62, y + side * 0.02, top - 0.17), s.at(x * wide * 0.62, y + side * 0.02, top - 0.03), s.at(x * wide * 0.96, y + side * 0.02, top - 0.03)], plain(lamp), depth)
+        }
+        sheet(mut m, [s.at(-0.26, y + side * 0.02, sill + 0.04), s.at(0.26, y + side * 0.02, sill + 0.04), s.at(0.26, y + side * 0.02, sill + 0.14), s.at(-0.26, y + side * 0.02, sill + 0.14)], plain(rgb(0xc9ccd0)), depth)
+    }
+    let snowed = freeski.terrain.noise(number, 3, 53) > 0.35
+    let white = freeski.scene.aired(freeski.rig.snow(UP), away)
+    for k in 1..BODY.len() {
+        let ((y0, w0, _, top0), (y1, w1, _, top1)) = (BODY[k - 1], BODY[k])
+        let lit = if snowed { white } else { freeski.mesh.shade(ink, UP.add(ahead.times(0.12 * k.to_f32() - 0.3)).unit()) }
+        sheet(mut m, [s.at(-w0, y0, top0), s.at(w0, y0, top0), s.at(w1, y1, top1), s.at(-w1, y1, top1)], plain(lit), depth)
+    }
+    for side in [-1.0f32, 1.0] {
+        if eye_x * side <= 0.85 { continue }
+        for y in [-1.3f32, 1.32] {
+            disc(mut m, s, side * 0.885, y, 0.33, 0.37, dark, depth)
+            if away < 110.0 { disc(mut m, s, side * 0.89, y, 0.32, 0.19, freeski.scene.aired(rgb(0x7d838a), away), depth) }
+        }
+    }
+    paint_cabin(mut m, s, number, ink, (eye_x, eye_y), depth, away)
+}
+
+/// The dark, soft-edged ground under a car.
+fn paint_under(mut m: freeski.mesh.Mesh, s: Spot, depth: f32) {
+    let (ink, none) = (rgb(0x36496b).with_alpha(0.62), rgb(0x4a689a).with_alpha(0.0))
+    let ends: [(f32, f32); 5] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0)]
+    for k in 1..ends.len() {
+        let ((x0, y0), (x1, y1)) = (ends[k - 1], ends[k])
+        let (a, b) = (s.at(x0 * 0.8, y0 * 1.95, 0.02), s.at(x1 * 0.8, y1 * 1.95, 0.02))
+        m.facet(s.at(0.0, 0.0, 0.02), a, b, ink, ink, ink, depth)
+        sheet(mut m, [a, b, s.at(x1 * 1.45, y1 * 2.6, 0.02), s.at(x0 * 1.45, y0 * 2.6, 0.02)], [ink, ink, none, none], depth)
+    }
+}
+
+/// A round plate on the side of a car.
+fn disc(mut m: freeski.mesh.Mesh, s: Spot, x: f32, y: f32, z: f32, r: f32, ink: ui.Color, depth: f32) {
+    let sides: u64 = 10
+    for k in 2..sides {
+        let (s0, c0) = std.f32.sin_cos((k - 1).to_f32() * std.f32.TAU / sides.to_f32())
+        let (s1, c1) = std.f32.sin_cos(k.to_f32() * std.f32.TAU / sides.to_f32())
+        m.facet(s.at(x, y + r, z), s.at(x, y + c0 * r, z + s0 * r), s.at(x, y + c1 * r, z + s1 * r), ink, ink, ink, depth)
+    }
+}
+
+/// The upper part of a car: glass between posts under a snow-covered roof.
+fn paint_cabin(mut m: freeski.mesh.Mesh, s: Spot, number: i64, ink: ui.Color, eye: (f32, f32), depth: f32, away: f32) {
+    let estate = freeski.terrain.noise(number, 4, 53) < 0.55
+    let tall: f32 = if freeski.terrain.noise(number, 5, 53) < 0.35 { 1.66 } else { 1.45 }
+    // Where the glass meets the body and where it meets the roof, at the back and at the front.
+    let (back, front) = (if estate { -2.0f32 } else { -1.75 }, 1.0f32)
+    let (rear, brow) = (if estate { -1.78f32 } else { -1.05 }, 0.28f32)
+    let (wide, narrow, belt): (f32, f32, f32) = (0.8, 0.63, 0.94)
+    let (deep, sheen) = (freeski.scene.aired(rgb(0x1a222b), away), freeski.scene.aired(rgb(0x5d7488), away))
+    let glass = [sheen, sheen, deep, deep]
+    for side in [-1.0f32, 1.0] {
+        if eye.0 * side <= 0.8 { continue }
+        let pane = [s.at(side * wide, back, belt), s.at(side * wide, front, belt), s.at(side * narrow, brow, tall), s.at(side * narrow, rear, tall)]
+        sheet(mut m, pane, plain(freeski.mesh.shade(ink, s.aside.times(side).add(UP.times(0.3)).unit())), depth)
+        for (from, to) in [(0.07f32, 0.5f32), (0.54, 0.93)] { sheet(mut m, inset(pane, from, 0.06, to, 0.88), glass, depth) }
+    }
+    if eye.1 > 1.0 {
+        let pane = [s.at(-wide, front, belt), s.at(wide, front, belt), s.at(narrow, brow, tall), s.at(-narrow, brow, tall)]
+        sheet(mut m, pane, plain(freeski.mesh.shade(ink, s.ahead.add(UP).unit())), depth)
+        sheet(mut m, inset(pane, 0.05, 0.04, 0.95, 0.92), glass, depth)
+    }
+    if eye.1 < back {
+        let pane = [s.at(-wide, back, belt), s.at(wide, back, belt), s.at(narrow, rear, tall), s.at(-narrow, rear, tall)]
+        sheet(mut m, pane, plain(freeski.mesh.shade(ink, s.ahead.times(-1.0).add(UP.times(0.4)).unit())), depth)
+        sheet(mut m, inset(pane, 0.08, 0.1, 0.92, 0.88), glass, depth)
+    }
+    let thick = 0.1 + 0.13 * freeski.terrain.noise(number, 6, 53)
+    let mid = Spot { foot: s.at(0.0, (rear + brow) * 0.5, tall - 0.02), aside: s.aside, ahead: s.ahead }
+    let long = (brow - rear) * 0.5
+    let edge: [(f32, f32); 9] = [(-0.7, -1.0), (0.7, -1.0), (1.0, -0.8), (1.0, 0.8), (0.7, 1.0), (-0.7, 1.0), (-1.0, 0.8), (-1.0, -0.8), (-0.7, -1.0)]
+    let crown = freeski.scene.aired(freeski.rig.snow(UP), away)
+    for k in 1..edge.len() {
+        let ((x0, y0), (x1, y1)) = (edge[k - 1], edge[k])
+        let (a, b) = (mid.at(x0 * narrow * 1.03, y0 * (long + 0.04), 0.0), mid.at(x1 * narrow * 1.03, y1 * (long + 0.04), 0.0))
+        let (c, d) = (mid.at(x1 * narrow * 0.8, y1 * (long - 0.12), thick), mid.at(x0 * narrow * 0.8, y0 * (long - 0.12), thick))
+        let out = s.aside.times(x0 + x1).add(s.ahead.times(y0 + y1)).unit()
+        if out.add(UP.times(0.8)).dot(m.cam.eye.sub(a)) > 0.0 {
+            let rim = freeski.scene.aired(freeski.rig.snow(out.add(UP.times(0.35)).unit()), away)
+            sheet(mut m, [a, b, c, d], [rim, rim, crown, crown], depth)
+        }
+        if m.cam.eye.z > c.z { m.facet(mid.at(0.0, 0.0, thick * 1.1), d, c, crown, crown, crown, depth) }
+    }
+}
+
+/// The part of a four-cornered pane from `x0`, `y0` to `x1`, `y1`, counted from 0 to 1 across it.
+fn inset(p: [freeski.space.V3; 4], x0: f32, y0: f32, x1: f32, y1: f32) -> [freeski.space.V3; 4] {
+    let (a, b) = (p[0].toward(p[1], x0), p[0].toward(p[1], x1))
+    let (c, d) = (p[3].toward(p[2], x1), p[3].toward(p[2], x0))
+    [a.toward(d, y0), b.toward(c, y0), b.toward(c, y1), a.toward(d, y1)]
+}
+
+/// A box from its underside: half-lengths `f` and `r`, and height `tall`.
+pub fn crate(mut m: freeski.mesh.Mesh, at: freeski.space.V3, f: freeski.space.V3, r: freeski.space.V3, tall: f32, ink: ui.Color) {
+    let up = high(tall)
+    for side in [-1.0f32, 1.0] {
+        for (out, along) in [(f.times(side), r), (r.times(side), f)] {
+            let c = at.add(out)
+            if out.dot(m.cam.eye.sub(c)) < 0.0 { continue }
+            m.quad(c.sub(along), c.add(along), c.add(along).add(up), c.sub(along).add(up), freeski.mesh.shade(ink, out.unit()), 2.0)
+        }
+    }
+    m.quad(at.sub(f).sub(r).add(up), at.add(f).sub(r).add(up), at.add(f).add(r).add(up), at.sub(f).add(r).add(up), freeski.mesh.shade(ink, UP), 2.1)
+}
+
+/// The finish banner across the outrun, facing up the hill: chequered cloth between two padded posts.
+fn paint_gate(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, x: f32, y: f32) {
+    let across = freeski.space.v3(0.35, 1.0, 0.0).unit().times(8.0)
+    let mid = t.at(x, y)
+    if !m.cam.sees(mid, 12.0) { return }
+    let away = distance(m, mid)
+    let a = t.at(x - across.x, y - across.y)
+    let b = t.at(x + across.x, y + across.y)
+    let top = std.f32.max(a.z, b.z) + 5.0
+    let (at, bt) = (freeski.space.v3(a.x, a.y, top), freeski.space.v3(b.x, b.y, top))
+    let steel = freeski.scene.aired(rgb(0xb9c0c6), away)
+    let blow = across.cross(UP).unit()
+    for (foot, head) in [(a, at), (b, bt)] {
+        freeski.rig.post(mut m, foot, head.add(high(0.12)), 0.09, 0.08, steel, 8)
+        m.limb(foot, foot.add(high(1.7)), 0.26, 0.24, freeski.scene.aired(rgb(0x2d5f94), away), 1.2)
+        if away < 120.0 {
+            freeski.rig.mound(mut m, t, foot, 0.26, 0.3)
+            for way in [-1.0f32, 1.0] {
+                let peg = t.at(foot.x + blow.x * 2.6 * way, foot.y + blow.y * 2.6 * way)
+                cord(mut m, head, peg, 0.015, rgb(0x3c434f), 1.0, 160.0)
+            }
+        }
+    }
+    freeski.rig.bar(mut m, at, bt, 0.06, steel, away < 200.0)
+    let columns: u64 = 20
+    let (red, white) = (freeski.scene.aired(rgb(0xc93a30), away), freeski.scene.aired(rgb(0xf1f3f6), away))
+    for k in 0..columns {
+        let (f, g) = (k.to_f32() / columns.to_f32(), (k.to_f32() + 1.0) / columns.to_f32())
+        for row in 0..2u64 {
+            let (p, light_p) = cloth(at, bt, blow, f, row)
+            let (q, light_q) = cloth(at, bt, blow, g, row)
+            let (r, _) = cloth(at, bt, blow, g, row + 1)
+            let (s, _) = cloth(at, bt, blow, f, row + 1)
+            let ink = if (k / 2 + row) % 2 == 0 { red } else { white }
+            let (ip, iq) = (lighted(ink, light_p), lighted(ink, light_q))
+            let depth = m.depth(p.toward(r, 0.5), 1.6)
+            sheet(mut m, [p, q, r, s], [ip, iq, iq, ip], depth)
+        }
+    }
+}
+
+/// A place on the banner, `f` along it and `row` squares down, and how brightly it is lit there.
+fn cloth(a: freeski.space.V3, b: freeski.space.V3, blow: freeski.space.V3, f: f32, row: u64) -> (freeski.space.V3, f32) {
+    let (wave, slope) = std.f32.sin_cos(f * 21.0)
+    let down = row.to_f32()
+    let hem = 0.05 * std.f32.sin(f * std.f32.PI * 4.0) * down
+    (a.toward(b, f).add(blow.times(wave * 0.07 * down)).sub(high(0.08 + 0.7 * down + hem)), 0.84 + 0.14 * slope)
+}
+
+fn lighted(ink: ui.Color, k: f32) -> ui.Color { ui.Color { r: ink.r * k, g: ink.g * k, b: ink.b * k, a: ink.a } }

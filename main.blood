@@ -1,0 +1,15 @@
+/// Freeski: ride the real mountain at Sogn Skisenter.
+namespace freeski
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } {
+        let g = Game.new()
+        g.outfit = freeski.save.load()
+        ui.run("Sogn Freeski", 1200.0, 750.0, move g, draw, { mut g, move msg, move cmds =>
+            let before = g.outfit
+            let next = on(mut g, msg, move cmds)
+            if g.outfit != before { let _ = freeski.save.store(g.outfit) }
+            move next
+        })
+    }
+}

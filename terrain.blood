@@ -1,0 +1,354 @@
+/// The mountain: snow surface, bare rock, groomed pistes and trees.
+namespace freeski.terrain
+
+const GROOM_CELL: f32 = 10.0
+const GROOM_WIDE: u64 = 360
+const GROOM_DEEP: u64 = 360
+const PISTE_CORE: f32 = 14.0
+const PISTE_EDGE: f32 = 26.0
+const ROCK_CELL: f32 = 4.0
+const ROCK_SIDE: u64 = 900
+/// Cells of the coarse forest and rock maps, for distant ground.
+const COVER_CELL: f32 = 40.0
+const COVER_SIDE: u64 = 90
+/// Snow starts to slide off at the first slope and never settles beyond the second, as rise over run.
+const BARE_FROM: f32 = 1.0
+const BARE_FULL: f32 = 1.55
+
+pub struct Terrain {
+    pub heights: Vec<f32>
+    rock: Vec<f32>
+    far_rock: Vec<f32>
+    wood: Vec<f32>
+    /// How groomed each cell is, from 0 (off-piste) to 1.
+    pub groomed: Vec<f32>
+    /// Jumps and rails, and which of them may touch each height cell, one bit each.
+    pub park: Vec<freeski.park.Feature>
+    marks: Vec<u32>
+    /// The groomed lanes under the lifts, and which of them may touch each groomed cell, one bit each.
+    pub tracks: Vec<freeski.track.Track>
+    lanes: Vec<u8>
+}
+
+@derive(Copy)
+pub struct Tree { pub foot: freeski.space.V3, pub tall: f32, pub shade: f32 }
+
+fn digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() }
+    else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 10 }
+    else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 36 }
+    else if c == '-' { 62 }
+    else { 63 }
+}
+
+pub fn load() -> Terrain {
+    let heights = read_heights()
+    let rock = bare(heights)
+    let groomed: Vec<f32> = Vec.filled(GROOM_WIDE * GROOM_DEEP, 0.0)
+    for run in freeski.data.RUNS {
+        for i in 1..run.count {
+            let (ax, ay) = freeski.data.RUN_POINTS[run.first + i - 1]
+            let (bx, by) = freeski.data.RUN_POINTS[run.first + i]
+            groom(mut groomed, ax, ay, bx, by)
+        }
+    }
+    let (ax, ay, bx, by) = freeski.park.groomed_line()
+    groom(mut groomed, ax, ay, bx, by)
+    let park = freeski.park.features()
+    let marks = mark(park)
+    let far_rock = thin(rock)
+    let tracks = freeski.track.load()
+    let lanes = mark_lanes(tracks)
+    Terrain { heights: move heights, rock: move rock, far_rock: move far_rock, wood: count_wood(), groomed: move groomed, park: move park, marks: move marks, tracks: move tracks, lanes: move lanes }
+}
+
+/// Undoes `encode` in tools/generate_relief.py.
+fn read_heights() -> Vec<f32> {
+    let side = freeski.relief_data.SIDE
+    let below: Vec<i64> = Vec.filled(side + 1, 0)
+    let heights: Vec<f32> = Vec.with_capacity(side * side)
+    for r in 0..side {
+        let row: view str = freeski.relief_data.HEIGHTS[r]
+        let (at, left, corner): (u64, i64, i64) = (0, 0, 0)
+        for c in 1..=side {
+            let code = digit(row.byte(at))
+            at += 1
+            let v = left + below[c] - corner + code.to_i64() - 31
+            if code == 63 {
+                v = (digit(row.byte(at)) * 4096 + digit(row.byte(at + 1)) * 64 + digit(row.byte(at + 2))).to_i64()
+                at += 3
+            }
+            corner = below[c]
+            below[c] = v
+            left = v
+            heights.push(v.to_f32() * 0.05)
+        }
+    }
+    move heights
+}
+
+/// How bare each rock cell is, from 0 (snow) to 1, judged by its steepness.
+fn bare(heights: Vec<f32>) -> Vec<f32> {
+    let side = freeski.relief_data.SIDE
+    let out: Vec<f32> = Vec.with_capacity(ROCK_SIDE * ROCK_SIDE)
+    for j in 0..ROCK_SIDE {
+        for i in 0..ROCK_SIDE {
+            let at = j * 2 * side + i * 2
+            let (a, b, c, d) = (heights[at], heights[at + 1], heights[at + side], heights[at + side + 1])
+            let slope = std.f32.hypot(b + d - a - c, c + d - a - b) / (2.0 * freeski.relief_data.CELL)
+            out.push(std.f32.clamp((slope - BARE_FROM) / (BARE_FULL - BARE_FROM), 0.0, 1.0))
+        }
+    }
+    move out
+}
+
+/// Averages the rock map onto the coarse cells.
+fn thin(rock: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(COVER_SIDE * COVER_SIDE, 0.0)
+    for j in 0..ROCK_SIDE {
+        for i in 0..ROCK_SIDE { out[j / 10 * COVER_SIDE + i / 10] += rock[j * ROCK_SIDE + i] * 0.01 }
+    }
+    move out
+}
+
+/// How closed the measured forest is in each coarse cell, from 0 to 1.
+fn count_wood() -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(COVER_SIDE * COVER_SIDE, 0.0)
+    for j in 0..freeski.relief_data.TREES {
+        let row: view str = freeski.relief_data.TREETOPS[j]
+        for i in 0..freeski.relief_data.TREES {
+            if row.byte(i * 2 + 1) != '0' { out[j / 5 * COVER_SIDE + i / 5] += 0.1 }
+        }
+    }
+    for k in 0..out.len() { out[k] = std.f32.min(out[k], 1.0) }
+    move out
+}
+
+/// A value between the middles of square cells.
+fn between(cells: Vec<f32>, side: u64, cell: f32, x: f32, y: f32) -> f32 {
+    let u = std.f32.clamp(x / cell - 0.5, 0.0, side.to_f32() - 1.001)
+    let v = std.f32.clamp(y / cell - 0.5, 0.0, side.to_f32() - 1.001)
+    let (i, j) = (u.to_u64(), v.to_u64())
+    let (s, q) = (u - i.to_f32(), v - j.to_f32())
+    let at = j * side + i
+    (cells[at] * (1.0 - s) + cells[at + 1] * s) * (1.0 - q) + (cells[at + side] * (1.0 - s) + cells[at + side + 1] * s) * q
+}
+
+/// How much bare rock shows at a point, from 0 to 1.
+pub fn Terrain.rock_at(t: Terrain, x: f32, y: f32) -> f32 { between(t.rock, ROCK_SIDE, ROCK_CELL, x, y) }
+
+/// Bare rock averaged over some 40 metres.
+pub fn Terrain.far_rock_at(t: Terrain, x: f32, y: f32) -> f32 { between(t.far_rock, COVER_SIDE, COVER_CELL, x, y) }
+
+/// How closed the forest is around a point, from 0 to 1.
+pub fn Terrain.wood_at(t: Terrain, x: f32, y: f32) -> f32 { between(t.wood, COVER_SIDE, COVER_CELL, x, y) }
+
+/// The features near each height cell, so that heights elsewhere cost nothing extra.
+fn mark(park: Vec<freeski.park.Feature>) -> Vec<u32> {
+    let marks: Vec<u32> = Vec.filled(freeski.data.WIDE * freeski.data.DEEP, 0)
+    for k in 0..park.len() {
+        let (from, to) = park[k].span()
+        let bit: u32 = 1 << k.to_u32()
+        let along = from - 4.0
+        while along < to + 4.0 {
+            for across in [-6.0f32, 0.0, 6.0] {
+                let (x, y) = park[k].point(along, across)
+                marks[mark_at(x, y)] |= bit
+            }
+            along += 2.0
+        }
+    }
+    move marks
+}
+
+fn mark_lanes(tracks: Vec<freeski.track.Track>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(GROOM_WIDE * GROOM_DEEP)
+    for j in 0..GROOM_DEEP {
+        for i in 0..GROOM_WIDE {
+            let bits: u8 = 0
+            for k in 0..tracks.len() {
+                if tracks[k].touches((i.to_f32() + 0.5) * GROOM_CELL, (j.to_f32() + 0.5) * GROOM_CELL, GROOM_CELL) { bits |= 1 << k.to_u8() }
+            }
+            out.push(bits)
+        }
+    }
+    move out
+}
+
+fn mark_at(x: f32, y: f32) -> u64 {
+    cell_below(y, freeski.data.CELL, freeski.data.DEEP) * freeski.data.WIDE + cell_below(x, freeski.data.CELL, freeski.data.WIDE)
+}
+
+/// Bits for the features in `Terrain.park` that may be at a point.
+pub fn Terrain.marks_at(t: Terrain, x: f32, y: f32) -> u32 { t.marks[mark_at(x, y)] }
+
+/// Distance from a point to the segment from `a` to `b`.
+pub fn segment_distance(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let (dx, dy) = (bx - ax, by - ay)
+    let run = std.f32.max(dx * dx + dy * dy, 0.0001)
+    let t = std.f32.clamp(((x - ax) * dx + (y - ay) * dy) / run, 0.0, 1.0)
+    std.f32.hypot(x - ax - dx * t, y - ay - dy * t)
+}
+
+fn cell_below(v: f32, cell: f32, count: u64) -> u64 {
+    std.f32.clamp(v / cell, 0.0, count.to_f32() - 1.0).to_u64()
+}
+
+fn groom(mut into: Vec<f32>, ax: f32, ay: f32, bx: f32, by: f32) {
+    let x0 = cell_below(std.f32.min(ax, bx) - PISTE_EDGE, GROOM_CELL, GROOM_WIDE)
+    let x1 = cell_below(std.f32.max(ax, bx) + PISTE_EDGE, GROOM_CELL, GROOM_WIDE)
+    let y0 = cell_below(std.f32.min(ay, by) - PISTE_EDGE, GROOM_CELL, GROOM_DEEP)
+    let y1 = cell_below(std.f32.max(ay, by) + PISTE_EDGE, GROOM_CELL, GROOM_DEEP)
+    for j in y0..=y1 {
+        for i in x0..=x1 {
+            let d = segment_distance(i.to_f32() * GROOM_CELL, j.to_f32() * GROOM_CELL, ax, ay, bx, by)
+            let level = std.f32.clamp((PISTE_EDGE - d) / (PISTE_EDGE - PISTE_CORE), 0.0, 1.0)
+            let at = j * GROOM_WIDE + i
+            into[at] = std.f32.max(into[at], level)
+        }
+    }
+}
+
+/// Cubic B-spline weights at fraction `t`, which keep slopes continuous between samples.
+fn weights(t: f32) -> [f32; 4] {
+    let s = 1.0 - t
+    let (t2, t3) = (t * t, t * t * t)
+    [s * s * s / 6.0, (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0, (3.0 * t2 - 3.0 * t3 + 3.0 * t + 1.0) / 6.0, t3 / 6.0]
+}
+
+/// Snow height in metres above sea level at a point, with jumps and the walls along the lifts.
+pub fn Terrain.height(t: Terrain, x: f32, y: f32) -> f32 {
+    let z = t.ground(x, y)
+    let bits = t.marks_at(x, y)
+    if bits != 0 {
+        for k in 0..t.park.len() {
+            if (bits >> k.to_u32()) & 1 == 1 { z += t.park[k].raise(x, y) }
+        }
+    }
+    let lanes = t.lanes_at(x, y)
+    if lanes == 0 { return z }
+    // Pistes that cross a lane cut through its walls.
+    let open = 1.0 - std.f32.min(t.piste_at(x, y) * 2.5, 1.0)
+    for k in 0..t.tracks.len() {
+        if (lanes >> k.to_u8()) & 1 == 0 { continue }
+        let (along, across) = t.tracks[k].local(x, y)
+        z += t.tracks[k].raise(along, across) * open
+    }
+    z
+}
+
+fn Terrain.lanes_at(t: Terrain, x: f32, y: f32) -> u8 {
+    t.lanes[cell_below(y, GROOM_CELL, GROOM_DEEP) * GROOM_WIDE + cell_below(x, GROOM_CELL, GROOM_WIDE)]
+}
+
+/// Snow height without jumps and walls.
+pub fn Terrain.ground(t: Terrain, x: f32, y: f32) -> f32 {
+    let u = std.f32.clamp(x / freeski.relief_data.CELL - 0.5, 1.0, freeski.relief_data.SIDE.to_f32() - 3.001)
+    let v = std.f32.clamp(y / freeski.relief_data.CELL - 0.5, 1.0, freeski.relief_data.SIDE.to_f32() - 3.001)
+    let (i, j) = (u.to_u64(), v.to_u64())
+    let wx = weights(u - i.to_f32())
+    let wy = weights(v - j.to_f32())
+    let sum: f32 = 0.0
+    for b in 0..4u64 {
+        let at = (j + b - 1) * freeski.relief_data.SIDE + i - 1
+        let row = t.heights[at] * wx[0] + t.heights[at + 1] * wx[1] + t.heights[at + 2] * wx[2] + t.heights[at + 3] * wx[3]
+        sum += row * wy[b]
+    }
+    sum
+}
+
+pub fn Terrain.at(t: Terrain, x: f32, y: f32) -> freeski.space.V3 { freeski.space.v3(x, y, t.height(x, y)) }
+
+pub fn Terrain.normal(t: Terrain, x: f32, y: f32) -> freeski.space.V3 {
+    let e: f32 = 1.5
+    let dx = (t.height(x + e, y) - t.height(x - e, y)) / (2.0 * e)
+    let dy = (t.height(x, y + e) - t.height(x, y - e)) / (2.0 * e)
+    freeski.space.v3(-dx, -dy, 1.0).unit()
+}
+
+/// Steepness of the snow in degrees, measured over some 10 metres and without jumps.
+pub fn Terrain.steepness(t: Terrain, x: f32, y: f32) -> f32 {
+    let e: f32 = 5.0
+    let dx = (t.ground(x + e, y) - t.ground(x - e, y)) / (2.0 * e)
+    let dy = (t.ground(x, y + e) - t.ground(x, y - e)) / (2.0 * e)
+    std.f32.atan2(std.f32.hypot(dx, dy), 1.0) * 360.0 / std.f32.TAU
+}
+
+/// How groomed the snow is at a point, from 0 to 1.
+pub fn Terrain.groom_at(t: Terrain, x: f32, y: f32) -> f32 {
+    let level = t.piste_at(x, y)
+    let lanes = t.lanes_at(x, y)
+    if lanes == 0 { return level }
+    for k in 0..t.tracks.len() {
+        if (lanes >> k.to_u8()) & 1 == 0 { continue }
+        let (along, across) = t.tracks[k].local(x, y)
+        level = std.f32.max(level, t.tracks[k].level(along, across))
+    }
+    level
+}
+
+/// How groomed the pistes are at a point, from 0 to 1, without the lanes under the lifts.
+pub fn Terrain.piste_at(t: Terrain, x: f32, y: f32) -> f32 {
+    let u = std.f32.clamp(x / GROOM_CELL, 0.0, GROOM_WIDE.to_f32() - 1.001)
+    let v = std.f32.clamp(y / GROOM_CELL, 0.0, GROOM_DEEP.to_f32() - 1.001)
+    let (i, j) = (u.to_u64(), v.to_u64())
+    let (s, q) = (u - i.to_f32(), v - j.to_f32())
+    let at = j * GROOM_WIDE + i
+    let low = t.groomed[at] * (1.0 - s) + t.groomed[at + 1] * s
+    let high = t.groomed[at + GROOM_WIDE] * (1.0 - s) + t.groomed[at + GROOM_WIDE + 1] * s
+    low * (1.0 - q) + high * q
+}
+
+pub fn inside(x: f32, y: f32) -> bool {
+    let margin: f32 = 40.0
+    x > margin && y > margin && x < freeski.data.WIDE.to_f32() * freeski.data.CELL - margin && y < freeski.data.DEEP.to_f32() * freeski.data.CELL - margin
+}
+
+/// A repeatable value from 0 to 1 for a grid cell.
+@overflow(wrap)
+pub fn noise(i: i64, j: i64, salt: u32) -> f32 {
+    let h: u32 = i.to_u32() * 374761393 + j.to_u32() * 668265263 + salt * 1274126177
+    h = (h ^ (h >> 13)) * 1274126177
+    h = h ^ (h >> 16)
+    (h & 65535).to_f32() / 65536.0
+}
+
+pub fn tree_cell(v: f32) -> i64 { std.f32.floor(v / freeski.relief_data.TREE_CELL).to_i64() }
+
+/// The tree measured in a grid cell, if any; pistes, lift lines and buildings are kept clear.
+pub fn Terrain.tree(t: Terrain, i: i64, j: i64) -> Option<Tree> {
+    let last = freeski.relief_data.TREES.to_i64()
+    if i < 0 || j < 0 || i >= last || j >= last { return .None }
+    let row: view str = freeski.relief_data.TREETOPS[j.to_u64()]
+    let tall = digit(row.byte(i.to_u64() * 2 + 1))
+    if tall == 0 { return .None }
+    let spot = digit(row.byte(i.to_u64() * 2))
+    let x = i.to_f32() * freeski.relief_data.TREE_CELL + ((spot % 4).to_f32() + 0.1 + 0.8 * noise(i, j, 1)) * freeski.relief_data.CELL
+    let y = j.to_f32() * freeski.relief_data.TREE_CELL + ((spot / 4).to_f32() + 0.1 + 0.8 * noise(i, j, 2)) * freeski.relief_data.CELL
+    if !inside(x, y) || t.groom_at(x, y) > 0.02 || freeski.scenery.clearing(x, y) { return .None }
+    .Some(Tree { foot: t.at(x, y), tall: tall.to_f32() * 0.5, shade: noise(i, j, 5) })
+}
+
+/// The nearest place to a point with snow to stand on and room between the trees.
+pub fn Terrain.clear_spot(t: Terrain, x: f32, y: f32) -> (f32, f32) {
+    for ring in 0..24u64 {
+        let away = ring.to_f32() * 3.0
+        for k in 0..12u64 {
+            let (s, c) = std.f32.sin_cos(k.to_f32() * std.f32.TAU / 12.0)
+            let (px, py) = (x + s * away, y + c * away)
+            if inside(px, py) && t.has_room(px, py) { return (px, py) }
+        }
+    }
+    (x, y)
+}
+
+fn Terrain.has_room(t: Terrain, x: f32, y: f32) -> bool {
+    if t.rock_at(x, y) > 0.1 { return false }
+    let (i, j) = (tree_cell(x), tree_cell(y))
+    for b in j - 1..=j + 1 {
+        for a in i - 1..=i + 1 {
+            if t.tree(a, b) is .Some(tree) && std.f32.hypot(tree.foot.x - x, tree.foot.y - y) < 3.5 { return false }
+        }
+    }
+    true
+}

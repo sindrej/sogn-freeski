@@ -1,0 +1,438 @@
+/// Draws the forest and the shadows of what stands on the snow.
+///
+/// Every tree has one shape, drawn from its seed. Up close it is built from boughs, farther away from
+/// ever fewer skirts with the same outline and colours. Neighbouring levels fade into each other over
+/// some metres, and each tree does so at its own distance.
+namespace freeski.forest
+
+const WHORLS: u64 = 14
+const TIERS: u64 = 8
+const FAR_TIERS: u64 = 4
+/// How far tree shadows are drawn.
+const SHADE_REACH: f32 = 150.0
+const FROST: u32 = 0xeef3fa
+const SHADED_SNOW: u32 = 0x9fb3d3
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// From 0 at `from` to 1 at `to`, which may be the smaller.
+fn ramp(v: f32, from: f32, to: f32) -> f32 { std.f32.clamp((v - from) / (to - from), 0.0, 1.0) }
+
+fn faded(ink: ui.Color, alpha: f32) -> ui.Color { ink.with_alpha(ink.a * alpha) }
+
+fn dimmed(ink: ui.Color, k: f32) -> ui.Color { ui.Color { r: ink.r * k, g: ink.g * k, b: ink.b * k, a: ink.a } }
+
+fn high(z: f32) -> freeski.space.V3 { freeski.space.v3(0.0, 0.0, z) }
+
+pub fn paint(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, s: freeski.scenery.Scenery) {
+    let eye = m.cam.eye
+    let half = freeski.scenery.bucket_size() * 0.5
+    for j in freeski.scenery.column(eye.y - freeski.scene.TREE_REACH)..=freeski.scenery.column(eye.y + freeski.scene.TREE_REACH) {
+        for i in freeski.scenery.column(eye.x - freeski.scene.TREE_REACH)..=freeski.scenery.column(eye.x + freeski.scene.TREE_REACH) {
+            let (x, y) = ((i.to_f32() * 2.0 + 1.0) * half - eye.x, (j.to_f32() * 2.0 + 1.0) * half - eye.y)
+            if x * m.cam.ahead.x + y * m.cam.ahead.y < -half * 1.5 { continue }
+            let k = j * freeski.scenery.buckets_across() + i
+            // Trees that hide each other need less detail, so in dense forest it ends sooner.
+            let crowd = ramp((s.starts[k + 1] - s.starts[k]).to_f32(), 8.0, 32.0)
+            for at in s.starts[k]..s.starts[k + 1] {
+                let tree = s.trees[at]
+                let away = tree.foot.sub(eye).length()
+                if away > freeski.scene.TREE_REACH || !m.cam.sees(tree.foot, tree.tall) { continue }
+                if away < SHADE_REACH { paint_shade(mut m, t, tree, 1.0 - away / SHADE_REACH) }
+                if tree.birch { paint_birch(mut m, tree, away, crowd) } else { paint_spruce(mut m, tree, away, crowd) }
+            }
+        }
+    }
+}
+
+/// The soft shadow of something `tall` standing at `foot`.
+pub fn cast(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, foot: freeski.space.V3, tall: f32, wide: f32, depth: f32) {
+    let sun = freeski.mesh.sun()
+    let (dx, dy) = (-sun.x / sun.z * tall * 0.9, -sun.y / sun.z * tall * 0.9)
+    let long = std.f32.hypot(dx, dy)
+    let (sx, sy) = (-dy / long * wide, dx / long * wide)
+    let mid = t.at(foot.x + dx * 0.35, foot.y + dy * 0.35)
+    let (left, right) = (t.at(mid.x + sx, mid.y + sy), t.at(mid.x - sx, mid.y - sy))
+    let tip = t.at(foot.x + dx, foot.y + dy)
+    let ink = ui.Color.from_rgb(0x4a689a, depth)
+    let rim = ink.with_alpha(0.0)
+    m.tri(foot, left, mid, ink, rim, ink, 0.75)
+    m.tri(foot, mid, right, ink, ink, rim, 0.75)
+    m.tri(left, tip, mid, rim, rim, ink, 0.75)
+    m.tri(mid, tip, right, ink, rim, rim, 0.75)
+}
+
+/// A tree's shadow and the darker snow around its foot.
+fn paint_shade(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, tree: freeski.scenery.Tree, near: f32) {
+    cast(mut m, t, tree.foot, tree.tall, tree.tall * if tree.birch { 0.17 } else { 0.2 }, near * if tree.birch { 0.26 } else { 0.44 })
+    let depth = ramp(near, 0.4, 0.7) * if tree.birch { 0.2 } else { 0.5 }
+    if depth <= 0.0 { return }
+    let radius = tree.tall * if tree.birch { 0.08 } else { 0.17 }
+    let ink = ui.Color.from_rgb(0x3f5a88, depth)
+    let rim = ink.with_alpha(0.0)
+    let corners = [round(t, tree.foot, radius, 0), round(t, tree.foot, radius, 1), round(t, tree.foot, radius, 2), round(t, tree.foot, radius, 3), round(t, tree.foot, radius, 4), round(t, tree.foot, radius, 5)]
+    for k in 0..6u64 { m.tri(tree.foot, corners[k], corners[(k + 1) % 6], ink, rim, rim, -radius * 0.3) }
+}
+
+fn round(t: freeski.terrain.Terrain, foot: freeski.space.V3, radius: f32, k: u64) -> freeski.space.V3 {
+    let (s, c) = std.f32.sin_cos(k.to_f32() * std.f32.TAU / 6.0)
+    t.at(foot.x + s * radius, foot.y + c * radius)
+}
+
+/// What makes a tree itself, whatever the distance.
+struct Look {
+    foot: freeski.space.V3
+    tall: f32
+    seed: i64
+    /// How far the top hangs out to the side.
+    lean: freeski.space.V3
+    wide: f32
+    /// How much snow it carries, from 0 to 1.
+    snow: f32
+    ink: ui.Color
+    /// The distance that decides how much detail it gets.
+    away: f32
+    /// Its depth among the other trees.
+    depth: f32
+}
+
+fn look_of(m: freeski.mesh.Mesh, tree: freeski.scenery.Tree, away: f32, crowd: f32) -> Look {
+    let seed = (tree.shade * 60000.0).to_i64()
+    let lean = freeski.space.compass(freeski.terrain.noise(seed, 1, 70) * std.f32.TAU).times(tree.tall * 0.05 * freeski.terrain.noise(seed, 2, 70))
+    Look {
+        foot: tree.foot
+        tall: tree.tall
+        seed
+        lean
+        wide: 0.17 + 0.09 * freeski.terrain.noise(seed, 3, 70)
+        snow: 0.5 + 0.5 * freeski.terrain.noise(seed, 4, 70)
+        ink: freeski.mesh.tint(rgb(0x1a3029), rgb(0x3a5540), tree.shade)
+        away: away * (0.85 + 0.3 * freeski.terrain.noise(seed, 5, 70)) * (1.0 + 0.28 * crowd * ramp(away, 12.0, 45.0))
+        depth: m.depth(tree.foot, 0.0)
+    }
+}
+
+/// The middle of the stem at the fraction `f` of the height.
+fn Look.stem(l: Look, f: f32) -> freeski.space.V3 { l.foot.add(l.lean.times(f * f)).add(high(l.tall * f)) }
+
+/// How far boughs reach from the stem at the fraction `f` of the crown.
+fn Look.reach(l: Look, f: f32) -> f32 { l.tall * (l.wide * (1.0 - f) * (0.85 + 0.3 * f) + 0.018) }
+
+/// `p`, lifted so that the lowest boughs rest on the snow.
+fn Look.above_snow(l: Look, p: freeski.space.V3) -> freeski.space.V3 {
+    freeski.space.v3(p.x, p.y, std.f32.max(p.z, l.foot.z + l.tall * 0.015))
+}
+
+/// Light on the side of a crown that faces `out`.
+fn light(out: freeski.space.V3) -> f32 { 0.62 + 0.5 * std.f32.max(out.dot(freeski.mesh.sun()), -0.3) }
+
+/// Snow on a bough that faces `out`: warm in the sun, blue in the shade.
+fn snow_on(out: freeski.space.V3) -> ui.Color {
+    freeski.mesh.tint(rgb(SHADED_SNOW), rgb(0xf8f8f8), std.f32.clamp(0.55 + 0.75 * out.dot(freeski.mesh.sun()), 0.0, 1.0))
+}
+
+/// The direction a round crown faces at `x` from its left (-1) to its right edge (1).
+fn facing(m: freeski.mesh.Mesh, x: f32) -> freeski.space.V3 {
+    m.cam.right.times(x).sub(m.cam.ahead.times((1.0 - x * x).sqrt()))
+}
+
+fn paint_spruce(mut m: freeski.mesh.Mesh, tree: freeski.scenery.Tree, away: f32, crowd: f32) {
+    let l = look_of(m, tree, away, crowd)
+    if l.away > 190.0 { paint_far_spruce(mut m, l, ramp(l.away, 190.0, 215.0) * ramp(away, freeski.scene.TREE_REACH, freeski.scene.TREE_REACH - 70.0)) }
+    if l.away > 82.0 && l.away < 240.0 { paint_tiers(mut m, l, ramp(l.away, 82.0, 100.0) * ramp(l.away, 240.0, 215.0)) }
+    if l.away > 20.0 && l.away < 118.0 { paint_skirts(mut m, l, ramp(l.away, 20.0, 27.0) * ramp(l.away, 118.0, 100.0)) }
+    if l.away < 37.0 { paint_boughs(mut m, l, ramp(l.away, 37.0, 27.0)) }
+}
+
+/// A distant spruce: a broad foot and a narrow top.
+fn paint_far_spruce(mut m: freeski.mesh.Mesh, l: Look, alpha: f32) {
+    let split = 0.3 + 0.2 * freeski.terrain.noise(l.seed, 6, 70)
+    let needles = dimmed(l.ink, 0.8)
+    let (left, right) = (crown_ink(m, l, needles, -0.8, 0.07), crown_ink(m, l, needles, 0.8, 0.07))
+    let cap = crown_ink(m, l, needles, 0.0, 0.27)
+    let low = m.cam.right.times(l.reach(0.0) * 0.95)
+    let mid = m.cam.right.times(l.reach(split) * 1.05)
+    let skew = high(l.tall * 0.05 * (freeski.terrain.noise(l.seed, 7, 70) - 0.5))
+    let base = l.stem(0.03)
+    m.facet(base.sub(low).add(skew), base.add(low).sub(skew), l.stem(split + 0.3), faded(left, alpha), faded(right, alpha), faded(cap, alpha), l.depth)
+    let waist = l.stem(split)
+    m.facet(waist.sub(mid).sub(skew), waist.add(mid).add(skew), l.stem(1.0), faded(left, alpha), faded(right, alpha), faded(cap, alpha), l.depth - 0.1)
+}
+
+/// The colour of a crown at `x` across it, with the share `snow` of it white, seen through the air.
+fn crown_ink(m: freeski.mesh.Mesh, l: Look, needles: ui.Color, x: f32, snow: f32) -> ui.Color {
+    let out = facing(m, x)
+    let white = freeski.mesh.tint(snow_on(out), rgb(SHADED_SNOW), 0.45)
+    freeski.scene.aired(freeski.mesh.tint(dimmed(needles, light(out)), white, snow * l.snow), l.away)
+}
+
+/// A spruce at middle distance: a few skirts, white at the top and dark at the hem.
+fn paint_tiers(mut m: freeski.mesh.Mesh, l: Look, alpha: f32) {
+    let needles = dimmed(l.ink, 0.8)
+    let (left, mid, right) = (crown_ink(m, l, needles, -0.9, 0.08), crown_ink(m, l, needles, 0.0, 0.03), crown_ink(m, l, needles, 0.9, 0.08))
+    let cap = faded(crown_ink(m, l, needles, 0.0, 0.38), alpha)
+    for k in 0..FAR_TIERS {
+        let f = k.to_f32() / FAR_TIERS.to_f32()
+        let own = freeski.terrain.noise(l.seed, k.to_i64(), 65)
+        let reach = l.reach(f * 0.95) * (0.92 + 0.25 * own)
+        let hem = l.stem(0.03 + 0.9 * f)
+        let top = l.stem(std.f32.min(0.03 + 0.9 * f + 0.4, 1.0))
+        let tilt = high(reach * 0.35 * (own - 0.5))
+        let (p, r) = (hem.sub(m.cam.right.times(reach)).add(tilt), hem.add(m.cam.right.times(reach)).sub(tilt))
+        let q = hem.add(m.cam.right.times(reach * (own - 0.5) * 0.6)).sub(high(reach * 0.22))
+        let depth = l.depth - 0.1 * k.to_f32()
+        m.facet(top, p, q, cap, faded(left, alpha), faded(mid, alpha), depth)
+        m.facet(top, q, r, cap, faded(mid, alpha), faded(right, alpha), depth)
+    }
+}
+
+/// A spruce some way off: skirts with ragged hems and snow lying on them.
+fn paint_skirts(mut m: freeski.mesh.Mesh, l: Look, alpha: f32) {
+    let core = faded(freeski.scene.aired(freeski.mesh.tint(l.ink, rgb(0x0e1a18), 0.5), l.away), alpha)
+    let needles = [crown_ink(m, l, l.ink, -1.0, 0.05), crown_ink(m, l, l.ink, -0.6, 0.05), crown_ink(m, l, l.ink, -0.2, 0.05), crown_ink(m, l, l.ink, 0.2, 0.05), crown_ink(m, l, l.ink, 0.6, 0.05), crown_ink(m, l, l.ink, 1.0, 0.05)]
+    for k in 0..TIERS {
+        let f = k.to_f32() / TIERS.to_f32()
+        let reach = l.reach(f)
+        let hem = l.stem(0.03 + 0.9 * f)
+        let top = l.stem(std.f32.min(0.03 + 0.9 * f + 0.2, 1.0))
+        let depth = l.depth - 0.1 * k.to_f32()
+        let from = hem_at(m, l, hem, reach, 0, k)
+        for i in 0..5u64 {
+            let to = hem_at(m, l, hem, reach, i + 1, k)
+            m.facet(top, from, to, core, faded(needles[i], alpha), faded(needles[i + 1], alpha), depth)
+            from = to
+        }
+        for i in 0..3u64 {
+            let id = (k * 4 + i).to_i64()
+            let load = std.f32.clamp(l.snow * 1.5 - freeski.terrain.noise(l.seed, id, 64) * 0.8, 0.0, 0.95) * alpha
+            if load <= 0.08 { continue }
+            let own = freeski.terrain.noise(l.seed, id, 63)
+            let x = (i.to_f32() + own) * 0.62 - 0.93
+            let crest = hem.add(m.cam.right.times(x * reach * 0.85)).add(high(reach * (0.1 + 0.4 * freeski.terrain.noise(l.seed, id, 62) - 0.25 * x * x)))
+            let (near, far) = (m.cam.right.times(reach * (0.22 + 0.24 * own)), m.cam.right.times(reach * (0.46 - 0.24 * own)))
+            let end = crest.add(m.cam.right.times(x * reach * 0.25)).sub(high(reach * (0.2 + 0.2 * own)))
+            let drop = high(reach * (0.09 + 0.12 * own))
+            let white = freeski.scene.aired(snow_on(facing(m, std.f32.clamp(x, -1.0, 1.0))), l.away)
+            let (full, rind) = (white.with_alpha(load), white.with_alpha(load * 0.18))
+            m.facet(crest, crest.sub(near).sub(drop), end, full, rind, rind, depth - 0.05)
+            m.facet(crest, end, crest.add(far).sub(drop), full, rind, rind, depth - 0.05)
+        }
+    }
+}
+
+fn hem_at(m: freeski.mesh.Mesh, l: Look, hem: freeski.space.V3, reach: f32, i: u64, k: u64) -> freeski.space.V3 {
+    let x = i.to_f32() * 0.4 - 1.0
+    let ragged = freeski.terrain.noise(l.seed + i.to_i64(), k.to_i64(), 65)
+    l.above_snow(hem.add(m.cam.right.times(x * reach * (0.8 + 0.35 * ragged))).add(high(reach * (0.3 * x * x - 0.55 * ragged))))
+}
+
+/// A spruce close by: whorls of drooping boughs around the stem, each with snow along its back.
+fn paint_boughs(mut m: freeski.mesh.Mesh, l: Look, alpha: f32) {
+    let core = freeski.mesh.tint(l.ink, rgb(0x0e1a18), 0.55)
+    let toward = m.cam.eye.sub(l.stem(0.3))
+    let shadow = faded(core, alpha * ramp(std.f32.hypot(toward.x, toward.y), 1.0, 2.0))
+    let front = freeski.space.v3(toward.x, toward.y, 0.0).unit()
+    let fine = ramp(l.away, 19.0, 12.0)
+    m.limb(l.foot.sub(high(0.2)), l.stem(0.05), l.tall * 0.016, l.tall * 0.014, faded(rgb(0x3a322e), alpha), l.tall * 0.06 + 0.8)
+    for k in 0..WHORLS {
+        let f = k.to_f32() / (WHORLS - 1).to_f32()
+        let reach = l.reach(f)
+        let wide = m.cam.right.times(reach * 0.32)
+        let base = l.stem(0.02 + 0.91 * f)
+        if k > 0 { m.tri(base.sub(wide), base.add(wide), l.stem(std.f32.min(0.16 + 0.91 * f, 1.0)), shadow, shadow, shadow, -reach * 0.5) }
+        let boughs: u64 = if k < 6 { 11 } else if k < 10 { 8 } else { 6 }
+        for j in 0..boughs {
+            let own = freeski.terrain.noise(l.seed + j.to_i64() * 17, k.to_i64(), 66)
+            let (s, c) = std.f32.sin_cos((j.to_f32() + own * 0.7) * std.f32.TAU / boughs.to_f32() + f * 9.0)
+            let out = freeski.space.v3(s, c, 0.0)
+            // Boughs behind the stem are hidden by the rest of the crown.
+            let shown = if k < 2 { alpha } else { alpha * ramp(out.dot(front), -0.65, -0.45) }
+            if shown <= 0.0 { continue }
+            paint_bough(mut m, l, Bough { root: base.add(high(reach * if k == 0 { 0.2 } else { 0.3 })), out, long: reach * (0.78 + 0.4 * own), own, id: (k * 16 + j).to_i64() }, core, shown, fine)
+        }
+    }
+    let peak = l.stem(1.0)
+    let thin = m.cam.right.times(l.tall * 0.01)
+    let neck = l.stem(0.9)
+    let tip = faded(freeski.mesh.tint(l.ink, rgb(FROST), 0.6), alpha)
+    m.tri(neck.sub(thin), neck.add(thin), peak, faded(l.ink, alpha), faded(l.ink, alpha), tip, 0.05)
+}
+
+@derive(Copy)
+struct Bough { root: freeski.space.V3, out: freeski.space.V3, long: f32, own: f32, id: i64 }
+
+/// One bough: a mass of needles, sprays that grow out along both sides when close, and a cushion of snow.
+fn paint_bough(mut m: freeski.mesh.Mesh, l: Look, b: Bough, core: ui.Color, shown: f32, fine: f32) {
+    let long = b.long
+    let tip = l.above_snow(b.root.add(b.out.times(long)).sub(high(long * (0.45 + 0.3 * b.own))))
+    let back = b.root.toward(tip, 0.6).add(high(long * 0.12))
+    // Boughs in the camera's face would hide the whole view.
+    let alpha = shown * ramp(back.sub(m.cam.eye).length(), 0.8, 1.8)
+    if alpha <= 0.0 { return }
+    let across = freeski.space.v3(b.out.y, -b.out.x, 0.0)
+    let side = across.times(long * (0.34 - 0.18 * fine))
+    let sag = high(long * (0.2 - 0.08 * fine))
+    let (left, right) = (l.above_snow(back.sub(side).sub(sag)), l.above_snow(back.add(side).sub(sag)))
+    let needle = dimmed(l.ink, light(b.out))
+    let (root_ink, mid_ink) = (faded(core, alpha), faded(needle, alpha))
+    let rim = faded(dimmed(needle, 0.8), alpha)
+    let end = faded(freeski.mesh.tint(needle, rgb(0xb9c9c4), 0.15), alpha)
+    m.tri(b.root, left, back, root_ink, rim, mid_ink, 0.0)
+    m.tri(b.root, back, right, root_ink, mid_ink, rim, 0.0)
+    m.tri(back, left, tip, mid_ink, rim, end, 0.0)
+    m.tri(back, tip, right, mid_ink, end, rim, 0.0)
+    if fine > 0.0 { paint_sprays(mut m, l, b, [b.root, back, tip], across, needle, alpha, fine) }
+    // Seen from below, the needles hide the snow.
+    let above = ramp(b.out.times(0.5).add(high(0.86)).dot(m.cam.eye.sub(back).unit()), -0.25, 0.1)
+    let load = std.f32.clamp((l.snow * 1.25 - b.own * 0.35) * 1.4, 0.0, 1.0) * (0.55 + 0.45 * above)
+    if load <= 0.0 { return }
+    let white = snow_on(b.out)
+    let crest = back.add(high(long * 0.07))
+    let broad = 0.4 + 0.35 * freeski.terrain.noise(l.seed, b.id, 63)
+    let (from, to) = (crest.toward(b.root, 0.75 * load), crest.toward(tip, (0.45 + 0.45 * b.own) * load))
+    let reach = across.times(long * 0.34)
+    let (near, far) = (crest.toward(back.sub(reach).sub(high(long * 0.2)), broad * load), crest.toward(back.add(reach).sub(high(long * 0.2)), (1.1 - broad) * load))
+    // The snow thins out into the colour of the needles, so that its edge is soft but never see-through.
+    let (full, rind) = (faded(white, alpha), faded(freeski.mesh.tint(needle, white, 0.3), alpha))
+    if fine <= 0.0 {
+        for (p, q) in [(from, near), (near, to), (to, far), (far, from)] { m.tri(crest, p, q, full, rind, rind, 0.06) }
+        return
+    }
+    let edge = [from, bulge(crest, from, near, fine * b.own), near, bulge(crest, near, to, fine * (1.0 - b.own)), to, bulge(crest, to, far, fine * b.own), far, bulge(crest, far, from, fine * (1.0 - b.own))]
+    for k in 0..8u64 { m.tri(crest, edge[k], edge[(k + 1) % 8], full, rind, rind, 0.06 + long * 0.05 * fine) }
+}
+
+/// The middle of an edge, pushed away from `heart` by `much`.
+fn bulge(heart: freeski.space.V3, a: freeski.space.V3, b: freeski.space.V3, much: f32) -> freeski.space.V3 {
+    let mid = a.toward(b, 0.5)
+    mid.add(mid.sub(heart).times(much * 0.7))
+}
+
+/// Hanging sprays along both sides of a bough whose back runs through `spine`. They grow with `fine`,
+/// and between them others grow as the camera comes closer still.
+fn paint_sprays(mut m: freeski.mesh.Mesh, l: Look, b: Bough, spine: [freeski.space.V3; 3], across: freeski.space.V3, needle: ui.Color, alpha: f32, fine: f32) {
+    let closer = ramp(l.away, 11.0, 7.0)
+    let half = 0.1 - 0.035 * closer
+    for i in 0..10u64 {
+        let grown = if i % 2 == 0 { fine } else { closer }
+        if grown <= 0.0 { continue }
+        let at = 0.16 + 0.085 * i.to_f32()
+        let (p, q, ahead) = (along(spine, at - half), along(spine, at + half), along(spine, std.f32.min(at + 0.16, 1.0)))
+        for hand in [-1.0f32, 1.0] {
+            let own = freeski.terrain.noise(l.seed + i.to_i64() * 3 + hand.to_i64(), b.id, 68)
+            let far = b.long * (0.42 - 0.8 * (at - 0.45) * (at - 0.45)) * (0.6 + 0.6 * own) * grown
+            let tip = l.above_snow(ahead.add(across.times(hand * far)).sub(high(b.long * (0.1 + 0.16 * own) * grown)))
+            let ink = dimmed(needle, 0.62 + 0.6 * own)
+            m.tri(p, q, tip, faded(dimmed(ink, 0.7), alpha), faded(ink, alpha), faded(ink, alpha), 0.02)
+        }
+    }
+}
+
+/// A point the fraction `f` along a spine that bends at 0.6.
+fn along(spine: [freeski.space.V3; 3], f: f32) -> freeski.space.V3 {
+    if f < 0.6 { spine[0].toward(spine[1], f / 0.6) } else { spine[1].toward(spine[2], (f - 0.6) / 0.4) }
+}
+
+/// A frosted birch: one to three dark stems and thin twigs, white with frost.
+fn paint_birch(mut m: freeski.mesh.Mesh, tree: freeski.scenery.Tree, away: f32, crowd: f32) {
+    let l = look_of(m, tree, away, crowd)
+    let bark = freeski.scene.aired(freeski.mesh.tint(rgb(0x3b3130), rgb(0x5a4d49), tree.shade), away)
+    if l.away > 150.0 { paint_far_birch(mut m, l, bark, ramp(l.away, 150.0, 175.0) * ramp(away, freeski.scene.TREE_REACH, freeski.scene.TREE_REACH - 70.0)) }
+    if l.away > 200.0 { return }
+    let (alpha, near) = (ramp(l.away, 200.0, 175.0), ramp(l.away, 90.0, 68.0))
+    let stems: u64 = 1 + (freeski.terrain.noise(l.seed, 8, 70) * 2.99).to_u64()
+    let limbs: u64 = 12 / stems
+    for s in 0..stems {
+        let own = freeski.terrain.noise(l.seed, s.to_i64(), 71)
+        let spread = if stems == 1 { 0.05 } else { 0.1 + 0.08 * own }
+        let out = freeski.space.compass((s.to_f32() + 0.6 * own) * std.f32.TAU / stems.to_f32() + tree.shade * 7.0)
+        let tall = l.tall * if s == 0 { 0.92 } else { 0.68 + 0.2 * own }
+        let knee = l.foot.add(out.times(l.tall * spread * 0.75)).add(high(tall * 0.42))
+        let top = l.foot.add(out.times(l.tall * spread)).add(l.lean).add(high(tall))
+        let dark = faded(bark, alpha)
+        let girth = l.tall * 0.0095
+        strand(mut m, l, l.foot.sub(high(0.1)), knee, (girth, girth * 0.7), (dark, dark), 0.0)
+        strand(mut m, l, knee, top, (girth * 0.7, girth * 0.15), (dark, dark), 0.0)
+        for k in 0..limbs {
+            // Every other limb is only drawn close by.
+            let shown = alpha * if k % 2 == 0 { 1.0 } else { near }
+            if shown <= 0.0 { continue }
+            let f = (k.to_f32() + 0.7) / limbs.to_f32()
+            paint_limb(mut m, l, bark, along([l.foot, knee, top], 0.32 + 0.64 * f), f, (s * 16 + k).to_i64(), shown, near)
+        }
+    }
+}
+
+/// A limb with frosted twigs, inside the pale haze of the twigs too fine to draw.
+fn paint_limb(mut m: freeski.mesh.Mesh, l: Look, bark: ui.Color, from: freeski.space.V3, f: f32, id: i64, alpha: f32, near: f32) {
+    let own = freeski.terrain.noise(l.seed, id, 61)
+    let out = freeski.space.compass(id.to_f32() * 2.4 + own * 1.2 + l.wide * 40.0)
+    let long = l.tall * (0.3 - 0.17 * f) * (0.7 + 0.5 * own)
+    let tip = from.add(out.times(long)).add(high(long * (0.75 + 0.4 * own)))
+    let white = freeski.scene.aired(freeski.mesh.tint(rgb(0xcfdbec), rgb(0xfdfcfa), std.f32.clamp(0.5 + 0.6 * out.dot(freeski.mesh.sun()), 0.0, 1.0)), l.away)
+    let low = freeski.scene.aired(rgb(0xa3b3cd), l.away)
+    let frosted = freeski.mesh.tint(bark, white, 0.55)
+    strand(mut m, l, from, tip, (l.tall * 0.0035, l.tall * 0.001), (faded(bark, alpha), faded(frosted, alpha)), 0.02)
+    let haze = alpha * (0.4 - 0.22 * near)
+    tuft(mut m, l, from.toward(tip, 0.85), long * 0.7, white.with_alpha(haze), low.with_alpha(haze * 0.9), id)
+    if near <= 0.0 { return }
+    let twiggy = ramp(l.away, 52.0, 36.0)
+    for twig in 0..8i64 {
+        // Every other twig is only drawn close by.
+        let shown = alpha * near * if twig % 2 == 0 { 1.0 } else { twiggy }
+        if shown <= 0.0 { continue }
+        let sway = freeski.terrain.noise(l.seed + twig * 7, id, 62)
+        let turn = freeski.space.compass(id.to_f32() * 2.4 + twig.to_f32() * 2.4 + sway * 2.0)
+        let start = from.toward(tip, 0.3 + 0.1 * twig.to_f32())
+        let end = start.add(out.times(long * 0.2)).add(turn.times(long * (0.25 + 0.25 * sway))).add(high(long * (0.42 - 0.5 * sway)))
+        let half = end.sub(start).cross(m.cam.ahead).unit().times(std.f32.max(l.tall * 0.0022, l.depth * 0.6 / m.cam.focal))
+        let pale = freeski.mesh.tint(frosted, white, 0.5).with_alpha(shown)
+        m.tri(start.sub(half), start.add(half), end, pale, pale, white.with_alpha(shown), 0.04)
+    }
+}
+
+/// A thin stick. Far away it grows no thinner than a pixel but paler instead, so that it does not flicker.
+fn strand(mut m: freeski.mesh.Mesh, l: Look, a: freeski.space.V3, b: freeski.space.V3, half: (f32, f32), inks: (ui.Color, ui.Color), lift: f32) {
+    let least = l.depth * 0.45 / m.cam.focal
+    let side = b.sub(a).cross(m.cam.ahead).unit()
+    let (wa, wb) = (std.f32.max(half.0, least), std.f32.max(half.1, least))
+    let (ia, ib) = (faded(inks.0, std.f32.max(half.0 / wa, 0.5)), faded(inks.1, std.f32.max(half.1 / wb, 0.5)))
+    let (p, q) = (side.times(wa), side.times(wb))
+    let depth = m.depth(a.toward(b, 0.5), lift)
+    m.facet(a.sub(p), a.add(p), b.add(q), ia, ia, ib, depth)
+    m.facet(a.sub(p), b.add(q), b.sub(q), ia, ib, ib, depth)
+}
+
+/// An uneven, soft clump of twigs that fades out at its rim.
+fn tuft(mut m: freeski.mesh.Mesh, l: Look, at: freeski.space.V3, radius: f32, ink: ui.Color, low: ui.Color, id: i64) {
+    let depth = m.depth(at, 0.0)
+    let from = tuft_rim(m, l, at, radius, id, 0)
+    for k in 0..5u64 {
+        let to = tuft_rim(m, l, at, radius, id, (k + 1) % 5)
+        let rim = if k == 2 || k == 3 { low } else { ink }
+        m.facet(at, from, to, ink, rim.with_alpha(0.0), rim.with_alpha(0.0), depth)
+        from = to
+    }
+}
+
+fn tuft_rim(m: freeski.mesh.Mesh, l: Look, at: freeski.space.V3, radius: f32, id: i64, k: u64) -> freeski.space.V3 {
+    let own = freeski.terrain.noise(l.seed + k.to_i64(), id, 60)
+    let (s, c) = std.f32.sin_cos((k.to_f32() + 0.25 + 0.4 * own) * std.f32.TAU / 5.0)
+    let reach = radius * (0.8 + 0.6 * own)
+    at.add(m.cam.right.times(c * reach)).add(high(s * reach))
+}
+
+/// A distant birch: a pale crown that thins out at the rim, over a dark stem.
+fn paint_far_birch(mut m: freeski.mesh.Mesh, l: Look, bark: ui.Color, alpha: f32) {
+    let sunny = 0.5 + 0.5 * m.cam.right.dot(freeski.mesh.sun())
+    let (white, low) = (freeski.scene.aired(rgb(0xf2f4f8), l.away), freeski.scene.aired(rgb(0xa3b3cd), l.away))
+    let (left, right) = (freeski.mesh.tint(white, low, sunny), freeski.mesh.tint(low, white, sunny))
+    let wide = m.cam.right.times(l.tall * (l.wide + 0.09))
+    let (mid, top) = (l.stem(0.6), l.stem(1.0))
+    let base = l.stem(0.12)
+    let heart = freeski.mesh.tint(white, bark, 0.25)
+    m.facet(base, mid.sub(wide), top, heart.with_alpha(alpha * 0.5), left.with_alpha(alpha * 0.15), white.with_alpha(alpha * 0.75), l.depth)
+    m.facet(base, top, mid.add(wide), heart.with_alpha(alpha * 0.5), white.with_alpha(alpha * 0.75), right.with_alpha(alpha * 0.15), l.depth)
+    let thin = m.cam.right.times(l.tall * 0.02)
+    m.facet(l.foot.sub(thin), l.foot.add(thin), l.stem(0.75), faded(bark, alpha * 0.7), faded(bark, alpha * 0.7), bark.with_alpha(0.0), l.depth - 0.1)
+}

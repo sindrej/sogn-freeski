@@ -1,0 +1,206 @@
+/// Steel parts shared by the lifts.
+namespace freeski.rig
+
+const UP: freeski.space.V3 = freeski.space.V3 { x: 0.0, y: 0.0, z: 1.0 }
+pub const DARK: u32 = 0x3a3b3d
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// Directions at a mast: `out` towards the uphill rope and `ahead` up the line, both level.
+@derive(Copy)
+pub struct Frame { pub top: freeski.space.V3, pub out: freeski.space.V3, pub ahead: freeski.space.V3 }
+
+pub fn Frame.at(f: Frame, out: f32, ahead: f32, z: f32) -> freeski.space.V3 {
+    f.top.add(f.out.times(out)).add(f.ahead.times(ahead)).add(UP.times(z))
+}
+
+/// The directions at mast `i` of a lift.
+pub fn frame_of(lift: freeski.scenery.Lift, i: u64) -> Frame {
+    let out = lift.across().unit()
+    Frame { top: lift.masts[i], out, ahead: out.cross(UP) }
+}
+
+/// A post and arm as plain strips, for masts far away.
+pub fn far_mast(mut m: freeski.mesh.Mesh, f: Frame, tall: f32, reach: f32, drops: [f32; 2], ink: ui.Color, away: f32) {
+    let width = std.f32.max(0.34, away * 0.0014)
+    freeski.world.beam(mut m, f.at(0.0, 0.0, -tall), f.top, width, ink, 1.0)
+    if reach == 0.0 { return }
+    freeski.world.beam(mut m, f.at(0.0, 0.0, -drops[0]), f.at(reach, 0.0, -drops[0]), width, ink, 1.0)
+    freeski.world.beam(mut m, f.at(0.0, 0.0, -drops[1]), f.at(-reach, 0.0, -drops[1]), width, ink, 1.0)
+}
+
+/// A steel bar, with a cushion of snow along the top if `snowy`.
+pub fn bar(mut m: freeski.mesh.Mesh, a: freeski.space.V3, b: freeski.space.V3, r: f32, ink: ui.Color, snowy: bool) {
+    m.limb(a, b, r, r, ink, 1.1)
+    if !snowy { return }
+    let up = UP.times(r * 0.7)
+    cushion(mut m, a.add(up), b.add(up), b.sub(a).cross(UP).unit().times(r * 1.15), r * 0.4 + 0.05, 1.25)
+}
+
+/// A square beam from `a` to `b` with half-widths `u` and `v`; `capped` closes its ends.
+pub fn girder(mut m: freeski.mesh.Mesh, a: freeski.space.V3, b: freeski.space.V3, u: freeski.space.V3, v: freeski.space.V3, ink: ui.Color, capped: bool) {
+    for side in [-1.0f32, 1.0] {
+        for (n, w) in [(u.times(side), v), (v.times(side), u)] {
+            let (p, q) = (a.add(n), b.add(n))
+            if n.dot(m.cam.eye.sub(p)) <= 0.0 { continue }
+            let lit = freeski.mesh.shade(ink, n.unit())
+            let (worn, bright) = (freeski.mesh.tint(lit, rgb(0x2c3138), 0.3), freeski.mesh.tint(lit, rgb(0xc4d2e2), 0.1))
+            m.tri(p.sub(w), p.add(w), q.add(w), worn, bright, bright, 1.1)
+            m.tri(p.sub(w), q.add(w), q.sub(w), worn, bright, worn, 1.1)
+        }
+    }
+    if !capped { return }
+    for (end, n) in [(a, a.sub(b)), (b, b.sub(a))] {
+        if n.dot(m.cam.eye.sub(end)) <= 0.0 { continue }
+        m.quad(end.sub(u).sub(v), end.add(u).sub(v), end.add(u).add(v), end.sub(u).add(v), freeski.mesh.shade(ink, n.unit()), 1.1)
+    }
+}
+
+/// A wheel of radius `r` standing along the rope.
+pub fn wheel(mut m: freeski.mesh.Mesh, f: Frame, hub: freeski.space.V3, r: f32, fine: bool) {
+    let teeth: u64 = 12
+    let ink = rgb(DARK)
+    let half = f.out.times(0.045)
+    for k in 0..teeth {
+        let (p, q) = (spoke(f, k, teeth), spoke(f, k + 1, teeth))
+        let (a, b) = (hub.add(p.times(r)), hub.add(q.times(r)))
+        m.quad(a, b, hub.add(q.times(r * 0.74)), hub.add(p.times(r * 0.74)), freeski.mesh.shade(rgb(0x85847c), f.out), 1.3)
+        if fine { m.quad(a.sub(half), b.sub(half), b.add(half), a.add(half), freeski.mesh.shade(ink, p), 1.32) }
+    }
+    if !fine { return }
+    for k in 0..3u64 {
+        let p = spoke(f, k, 6).times(r * 0.76)
+        m.limb(hub.sub(p), hub.add(p), 0.025, 0.025, ink, 1.3)
+    }
+}
+
+fn spoke(f: Frame, k: u64, count: u64) -> freeski.space.V3 {
+    let (s, c) = std.f32.sin_cos(k.to_f32() * std.f32.TAU / count.to_f32())
+    f.ahead.times(c).add(UP.times(s))
+}
+
+/// `width`, or more where that would be too thin to see.
+pub fn thick(m: freeski.mesh.Mesh, p: freeski.space.V3, width: f32) -> f32 { std.f32.max(width, m.depth(p, 0.0) * 1.5 / m.cam.focal) }
+
+/// One cross-section of a lofted shape: its middle, two half-axes across the shape and its colour.
+@derive(Copy)
+pub struct Ring { pub at: freeski.space.V3, pub u: freeski.space.V3, pub v: freeski.space.V3, pub ink: ui.Color }
+
+/// Snow lit by the sun and, in shade, by the blue sky.
+pub fn snow(n: freeski.space.V3) -> ui.Color {
+    freeski.mesh.tint(rgb(0x9fb2d3), rgb(0xf9fafc), std.f32.clamp(0.34 + 0.72 * n.dot(freeski.mesh.sun()), 0.0, 1.0))
+}
+
+fn ring_normal(rings: [Ring], k: u64, s: f32, c: f32) -> freeski.space.V3 {
+    let r = rings[k]
+    let (before, after) = (rings[if k > 0 { k - 1 } else { 0 }], rings[std.num.min<u64>(k + 1, rings.len() - 1)])
+    let axis = after.at.sub(before.at)
+    let long = std.f32.max(axis.length(), 0.0001)
+    let taper = (before.u.length() - after.u.length()) / long
+    let round = r.u.times(c / r.u.length()).add(r.v.times(s / r.v.length()))
+    round.add(axis.times(taper / long)).unit()
+}
+
+/// A smooth skin over `rings`, sorted as one part at `depth`. In every ring `u` cross `v` points to the next.
+pub fn loft(mut m: freeski.mesh.Mesh, rings: [Ring], sides: u64, depth: f32) {
+    for k in 1..rings.len() {
+        let (low, high) = (rings[k - 1], rings[k])
+        let (a, b) = (low.at.add(low.u), high.at.add(high.u))
+        let (ia, ib) = (freeski.mesh.shade(low.ink, ring_normal(rings, k - 1, 0.0, 1.0)), freeski.mesh.shade(high.ink, ring_normal(rings, k, 0.0, 1.0)))
+        for i in 1..=sides {
+            let (s, c) = std.f32.sin_cos(i.to_f32() * std.f32.TAU / sides.to_f32())
+            let (d, e) = (low.at.add(low.u.times(c)).add(low.v.times(s)), high.at.add(high.u.times(c)).add(high.v.times(s)))
+            let (id, ie) = (freeski.mesh.shade(low.ink, ring_normal(rings, k - 1, s, c)), freeski.mesh.shade(high.ink, ring_normal(rings, k, s, c)))
+            let face = d.sub(a).cross(b.sub(a)).add(e.sub(b).cross(e.sub(d)))
+            if face.dot(m.cam.eye.sub(a.toward(e, 0.5))) > 0.0 {
+                m.facet(a, d, e, ia, id, ie, depth)
+                m.facet(a, e, b, ia, ie, ib, depth)
+            }
+            a = d
+            b = e
+            ia = id
+            ib = ie
+        }
+    }
+}
+
+/// A bent round limb through `points` with a radius at each. `wide` must not run along it.
+pub fn sleeve(mut m: freeski.mesh.Mesh, points: [(freeski.space.V3, f32)], wide: freeski.space.V3, ink: ui.Color, sides: u64, depth: f32) {
+    let rings: Vec<Ring> = Vec.with_capacity(points.len())
+    for k in 0..points.len() {
+        let (at, r) = points[k]
+        let (before, after) = (points[if k > 0 { k - 1 } else { 0 }].0, points[std.num.min<u64>(k + 1, points.len() - 1)].0)
+        let axis = after.sub(before).unit()
+        let u = wide.sub(axis.times(wide.dot(axis))).unit()
+        rings.push(Ring { at, u: u.times(r), v: axis.cross(u).times(r), ink })
+    }
+    loft(mut m, rings, sides, depth)
+}
+
+/// A standing round post whose steel darkens and rusts a little towards the ground.
+pub fn post(mut m: freeski.mesh.Mesh, foot: freeski.space.V3, top: freeski.space.V3, low: f32, high: f32, ink: ui.Color, sides: u64) {
+    let up = top.sub(foot)
+    let u = m.cam.right.sub(up.unit().times(m.cam.right.dot(up.unit()))).unit()
+    let v = up.unit().cross(u)
+    for k in 0..4u64 {
+        let rings: [Ring; 2] = [post_ring(foot, up, u, v, low, high, ink, k), post_ring(foot, up, u, v, low, high, ink, k + 1)]
+        loft(mut m, rings, sides, m.depth(rings[0].at.toward(rings[1].at, 0.5), 1.0))
+    }
+}
+
+fn post_ring(foot: freeski.space.V3, up: freeski.space.V3, u: freeski.space.V3, v: freeski.space.V3, low: f32, high: f32, ink: ui.Color, k: u64) -> Ring {
+    let f = k.to_f32() * 0.25
+    let r = low + (high - low) * f
+    let worn = freeski.mesh.tint(ink, rgb(0x6e5444), 0.3 * (1.0 - f) * (1.0 - f))
+    Ring { at: foot.add(up.times(f)), u: u.times(r), v: v.times(r), ink: worn }
+}
+
+/// Snow heaped around something of radius `r` that stands at `foot`, melting into the ground.
+pub fn mound(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, foot: freeski.space.V3, r: f32, tall: f32) {
+    let sides: u64 = 10
+    let reach = r * 2.0 + tall * 1.6
+    let depth = m.depth(foot, 1.0)
+    for i in 0..sides {
+        let (a, b) = (freeski.space.compass(i.to_f32() * std.f32.TAU / sides.to_f32()), freeski.space.compass((i.to_f32() + 1.0) * std.f32.TAU / sides.to_f32()))
+        let front = a.add(b).dot(m.cam.eye.sub(foot)) > 0.0
+        let (p, q) = (foot.add(a.times(r * 0.9)).add(UP.times(tall)), foot.add(b.times(r * 0.9)).add(UP.times(tall)))
+        let (c, d) = (t.at(foot.x + a.x * reach, foot.y + a.y * reach), t.at(foot.x + b.x * reach, foot.y + b.y * reach))
+        let (ip, iq) = (snow(a.times(0.6).add(UP).unit()), snow(b.times(0.6).add(UP).unit()))
+        let part = if front { depth - 1.3 } else { depth + 0.6 }
+        m.facet(p, c, d, ip, ip.with_alpha(0.0), iq.with_alpha(0.0), part)
+        m.facet(p, d, q, ip, iq.with_alpha(0.0), iq, part)
+    }
+}
+
+/// A rounded cushion of snow lying along the line from `a` to `b`, `wide` to each side.
+pub fn cushion(mut m: freeski.mesh.Mesh, a: freeski.space.V3, b: freeski.space.V3, wide: freeski.space.V3, tall: f32, lift: f32) {
+    // From steeply below, what the snow lies on hides it.
+    let view = m.cam.eye.sub(a.toward(b, 0.5))
+    if -view.z > 0.6 * std.f32.hypot(view.x, view.y) { return }
+    let up = UP.times(tall)
+    let n = wide.unit()
+    let in_a = b.sub(a).unit().times(std.f32.min(tall, b.sub(a).length() * 0.3))
+    let depth = m.depth(a.toward(b, 0.5), lift)
+    let (left, crown, right) = (snow(UP.times(0.3).sub(n).unit()), snow(UP), snow(UP.times(0.3).add(n).unit()))
+    let (top_a, top_b) = (a.add(in_a).add(up), b.sub(in_a).add(up))
+    for (side, ink) in [(wide.times(-1.0), left), (wide, right)] {
+        let (p, q) = (a.add(side), b.add(side))
+        let (r, s) = (top_b.add(side.times(0.55)), top_a.add(side.times(0.55)))
+        if side.add(up.times(0.2)).dot(m.cam.eye.sub(p)) > 0.0 {
+            m.facet(p, q, r, ink, ink, crown, depth)
+            m.facet(p, r, s, ink, crown, crown, depth)
+        }
+    }
+    let (p, q, r, s) = (top_a.sub(wide.times(0.55)), top_b.sub(wide.times(0.55)), top_b.add(wide.times(0.55)), top_a.add(wide.times(0.55)))
+    for (end, x, y) in [(a, p, s), (b, q, r)] {
+        let out = end.sub(a.toward(b, 0.5))
+        if out.dot(m.cam.eye.sub(end)) <= 0.0 { continue }
+        let ink = snow(out.unit().add(UP.times(0.3)).unit())
+        m.facet(end.sub(wide), end.add(wide), y, ink, ink, crown, depth)
+        m.facet(end.sub(wide), y, x, ink, crown, crown, depth)
+    }
+    if m.cam.eye.z > top_a.toward(top_b, 0.5).z {
+        m.facet(p, q, r, crown, crown, crown, depth)
+        m.facet(p, r, s, crown, crown, crown, depth)
+    }
+}

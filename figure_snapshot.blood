@@ -1,0 +1,172 @@
+/// Developer tool: renders the skier's poses and movements, or the wardrobe portrait, without a window.
+///
+/// usage: blood run freeski.figure_snapshot.main -- OUT.bmp portrait|poses|grabs|MOVE [side|chase|front|FRACTION]
+///        blood run freeski.figure_snapshot.main -- PREFIX film MOVE DROP SECONDS
+///        blood run freeski.figure_snapshot.main -- PREFIX park MOVE JUMP KMH
+///
+/// MOVE is backflip, frontflip, grabflip, spin, turn, brake, tuck, jump or fall. The first form draws ten steps
+/// of it in one picture, or one step from ten sides when given a fraction of the move; the second rides the mountain, makes the
+/// move after SECONDS and writes ten frames; the third does it off a jump in the park.
+namespace freeski.figure_snapshot
+
+const STEPS: u64 = 10
+/// Length of the staged jumps in seconds.
+const AIR: f32 = 1.3
+
+fn posed(g: freeski.Game, k: u64) -> freeski.ride.Ride {
+    let r = freeski.ride.Ride.new(g.mountain, 0.0, 0.0, 0.0)
+    r.vel = freeski.space.v3(0.0, 14.0, 0.0)
+    r.crouch = 0.15
+    match k {
+        0 => {}
+        1 => r.heading = 2.5
+        2 => r.crouch = 1.0
+        3 => r.lean = 0.9
+        4 => { r.lean = -0.9; r.crouch = 0.4; r.heading = 3.6 }
+        5 => hold(mut r, .Safety, 0.0)
+        6 => hold(mut r, .Mute, 2.2)
+        7 => hold(mut r, .Tail, 1.3)
+        8 => hold(mut r, .Japan, 2.8)
+        _ => { r.crouch = 1.0; r.heading = 2.2 }
+    }
+    r.vel = freeski.space.compass(r.heading).times(14.0)
+    move r
+}
+
+fn hold(mut r: freeski.ride.Ride, grab: freeski.ride.Grab, spin: f32) {
+    r.airborne = true
+    r.air_time = AIR * 0.5
+    r.grab = grab
+    r.best_grab = grab
+    r.grab_time = 0.5
+    r.crouch = 0.9
+    r.spin = spin
+}
+
+/// The skier `f` of the way through a staged move on flat snow.
+fn staged(g: freeski.Game, move_name: str, f: f32) -> freeski.ride.Ride {
+    let r = freeski.ride.Ride.new(g.mountain, 0.0, 0.0, 0.0)
+    r.crouch = 0.15
+    r.time = f * AIR
+    r.vel = freeski.space.v3(0.0, 14.0, 0.0)
+    match move_name {
+        "turn" => r.lean = f * 2.0 - 1.0
+        "tuck" => r.crouch = 0.15 + 0.85 * f
+        "brake" => {
+            r.crouch = 0.15 + 0.35 * std.f32.min(f * 2.0, 1.0)
+            r.skid = 1.3 * std.f32.smoothstep(0.0, 0.7, f)
+        }
+        "fall" => { r.flip = -0.9; r.crash_left = 1.7 * (1.0 - f) }
+        _ => leap(mut r, move_name, f * AIR)
+    }
+    move r
+}
+
+/// Puts the skier `t` seconds into a jump that lasts `AIR`.
+fn leap(mut r: freeski.ride.Ride, move_name: str, t: f32) {
+    r.airborne = true
+    r.air_time = t
+    r.crouch = mix(0.15, 0.25, std.f32.min(t * 5.0, 1.0))
+    r.vel.z = 9.81 * (AIR * 0.5 - t)
+    let ramp = std.f32.clamp(std.f32.min((t - 0.05) / 0.15, (AIR - 0.08 - t) / 0.15), 0.0, 1.0)
+    let turned = std.f32.TAU * std.f32.clamp((t - 0.125) / 1.02, 0.0, 1.0)
+    match move_name {
+        "backflip" | "grabflip" => { r.flip = turned; r.flip_rate = 6.2 * ramp }
+        "frontflip" => { r.flip = -turned; r.flip_rate = -6.2 * ramp }
+        "spin" => { r.spin = turned; r.spin_rate = 6.2 * ramp }
+        _ => {}
+    }
+    if move_name == "grabflip" && t > 0.3 {
+        r.best_grab = .Safety
+        r.grab = if t < 1.0 { .Safety } else { .None }
+        r.grab_time = std.f32.min(t, 1.0) - 0.3
+        r.crouch = if t < 1.0 { 0.9 } else { mix(0.9, 0.25, std.f32.min((t - 1.0) * 6.0, 1.0)) }
+    }
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Ten skiers in two rows seen from behind, from the side or from the front.
+fn sheet(g: freeski.Game, name: str, view: str) -> Vec<ui.engine.TriInst> {
+    let cam = freeski.mesh.Camera.look(freeski.space.v3(0.0, -14.0, 5.0), freeski.space.v3(0.0, 0.0, 1.55), 960.0, 600.0)
+    cam.focal = 1320.0
+    let m = freeski.mesh.Mesh.new(cam)
+    let aim = match view { "side" => std.f32.PI * 0.5, "front" => 2.7, _ => 0.0 }
+    let moment = (std.num.parse_f64(view) ?? -1.0).to_f32()
+    let still = moment >= 0.0
+    for k in 0..STEPS {
+        if still { aim = k.to_f32() * std.f32.TAU / STEPS.to_f32() }
+        let f = if still { moment } else { k.to_f32() / (STEPS - 1).to_f32() }
+        let r = if name == "poses" { posed(g, k) } else if name == "grabs" { posed(g, 5 + k % 4) } else { staged(g, name, std.f32.min(f, 0.999)) }
+        let (along, rise) = (r.vel, r.vel.z)
+        r.heading += aim
+        r.vel = freeski.space.compass(std.f32.atan2(along.x, along.y) + aim).times(std.f32.hypot(along.x, along.y))
+        r.vel.z = rise
+        let high = if r.airborne && name != "poses" && name != "grabs" { 0.6 * f * (1.0 - f) } else { 0.0 }
+        r.pos = freeski.space.v3((k % 5).to_f32() * 1.9 - 3.8, 0.0, if k < 5 { 1.9 } else { -0.45 })
+        r.pos.z += high
+        let look = if name == "poses" { freeski.look.shuffled(k * 3) } else { freeski.look.Outfit {} }
+        freeski.figure.paint(mut m, r, freeski.space.v3(0.0, 0.0, 1.0), look)
+    }
+    m.sorted()
+}
+
+/// Holds the pedals for the move, `t` seconds after it began.
+fn press(mut g: freeski.Game, name: str, t: f32) {
+    let c = freeski.ride.Controls {}
+    match name {
+        "backflip" => { c.jump = true; c.brake = true }
+        "frontflip" => { c.jump = true; c.tuck = true }
+        "grabflip" => { c.jump = true; c.brake = true; c.grab = if g.ride.air_time > 0.35 && g.ride.air_time < 0.9 { .Safety } else { .None } }
+        "spin" => { c.jump = true; c.right = g.ride.airborne && std.f32.abs(g.ride.spin) < 5.3 }
+        "jump" => c.jump = true
+        "turn" => { c.right = t < 0.9; c.left = t >= 0.9 }
+        "brake" => c.brake = true
+        "tuck" => c.tuck = true
+        _ => {}
+    }
+    g.controls = if g.ride.airborne || t < 0.3 || name == "turn" || name == "brake" || name == "tuck" { c } else { freeski.ride.Controls {} }
+}
+
+/// Writes ten frames of the move from the game's own camera, 0.2 s apart.
+fn film(mut g: freeski.Game, prefix: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..STEPS * 12 {
+        if i % 12 == 0 { std.sys.Fs.write("$prefix${i / 12}.bmp", freeski.snapshot.bmp(freeski.frame(g, 960.0, 600.0)))? }
+        press(mut g, name, i.to_f32() / 60.0)
+        g.advance(0.0166667)
+    }
+}
+
+/// Puts the skier on the run-up to jump `k` in the park, going at `speed`.
+fn approach(mut g: freeski.Game, k: u64, speed: f32) {
+    let f = g.mountain.park[k]
+    let ramp = f.kind.shape().ramp
+    let (x, y) = f.point(-ramp - 25.0, 0.0)
+    g.start(0)
+    g.ride = freeski.ride.Ride.new(g.mountain, x, y, std.f32.atan2(f.east, f.north))
+    g.ride.vel = g.ride.vel.unit().times(speed)
+    g.follow(1000.0)
+    for _ in 0..600u64 {
+        let (along, _) = f.local(g.ride.pos.x, g.ride.pos.y)
+        if along < -ramp * 0.4 { g.advance(freeski.ride.DT) }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let g = freeski.Game.new()
+        if args[1] == "film" || args[1] == "park" {
+            let (k, much) = (std.num.parse_u64(args[3])?, std.num.parse_f64(args[4])?.to_f32())
+            if args[1] == "park" { approach(mut g, k, much / 3.6) } else {
+                g.start(k)
+                for _ in 0..(much * 60.0).to_u64() { g.advance(0.0166667) }
+            }
+            film(mut g, args[0], args[2])?
+            return
+        }
+        let view = if args.len() > 2 { args[2].clone() } else { "chase" }
+        let tris = if args[1] == "portrait" { freeski.portrait(g, 960.0, 600.0) } else { sheet(g, args[1], view) }
+        std.sys.Fs.write(args[0], freeski.snapshot.bmp(tris))?
+    }
+}

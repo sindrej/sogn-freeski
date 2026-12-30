@@ -1,0 +1,141 @@
+/// The masts and hangers of Sognaheisen, a T-bar lift that pulls riders two by two.
+namespace freeski.tbar
+
+const UP: freeski.space.V3 = freeski.space.V3 { x: 0.0, y: 0.0, z: 1.0 }
+/// How far a free hanger reaches below the rope.
+pub const HANG: f32 = 2.6
+const WHEEL: f32 = 0.21
+const STEEL: u32 = 0x76899b
+const SHADED: u32 = 0x5b6b7a
+/// Half the width of the post across and along the line.
+const POST: (f32, f32) = (0.27, 0.2)
+const RUNG_GAP: f32 = 0.3
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn paint_mast(mut m: freeski.mesh.Mesh, t: freeski.terrain.Terrain, lift: freeski.scenery.Lift, i: u64, away: f32) {
+    let f = freeski.rig.frame_of(lift, i)
+    let tall = f.top.z - t.height(f.top.x, f.top.y)
+    let steel = freeski.scene.aired(rgb(STEEL), away)
+    let last = i == 0 || i + 1 == lift.masts.len()
+    if away > 170.0 {
+        freeski.rig.far_mast(mut m, f, tall, if last { 0.0 } else { freeski.scenery.TBAR_GAUGE }, [0.1, 0.1], steel, away)
+        return
+    }
+    let (u, v) = (f.out.times(POST.0), f.ahead.times(POST.1))
+    for k in 0..4u64 {
+        freeski.rig.girder(mut m, f.at(0.0, 0.0, -tall * (1.0 - k.to_f32() * 0.25)), f.at(0.0, 0.0, -tall * (0.75 - k.to_f32() * 0.25)), u, v, steel, false)
+    }
+    if away < 80.0 { freeski.rig.mound(mut m, t, f.at(0.0, 0.0, -tall), 0.27, 0.3) }
+    if last { return }
+    let fine = away < 80.0
+    paint_head(mut m, f, steel, fine)
+    for side in [-1.0f32, 1.0] { paint_wheels(mut m, f, side, fine) }
+    if fine {
+        paint_ladder(mut m, f, tall)
+        paint_stop(mut m, f, tall)
+    }
+}
+
+/// The crossarm with its trays below and the lifting frame above.
+fn paint_head(mut m: freeski.mesh.Mesh, f: freeski.rig.Frame, steel: ui.Color, fine: bool) {
+    freeski.rig.girder(mut m, f.at(-1.5, 0.0, -0.12), f.at(1.5, 0.0, -0.12), f.ahead.times(0.13), UP.times(0.12), steel, true)
+    freeski.rig.cushion(mut m, f.at(-1.46, 0.0, 0.0), f.at(1.46, 0.0, 0.0), f.ahead.times(0.12), 0.1, 1.2)
+    let thin = (f.ahead.times(0.05), UP.times(0.05))
+    for side in [-1.0f32, 1.0] {
+        freeski.rig.girder(mut m, f.at(side * 0.35, 0.0, -0.5), f.at(side * 1.5, 0.0, -0.5), f.ahead.times(0.36), UP.times(0.07), rgb(SHADED), true)
+        if fine { freeski.rig.cushion(mut m, f.at(side * 0.4, 0.0, -0.43), f.at(side * 1.46, 0.0, -0.43), f.ahead.times(0.32), 0.09, 1.12) }
+        freeski.rig.girder(mut m, f.at(side * 1.15, 0.0, 0.0), f.at(side * 1.32, 0.0, 1.05), f.ahead.times(0.05), f.out.times(0.06), steel, false)
+        if fine {
+            freeski.rig.bar(mut m, f.at(side * 0.25, 0.0, -0.95), f.at(side * 0.95, 0.0, -0.57), 0.05, rgb(SHADED), false)
+            freeski.rig.bar(mut m, f.at(side * 1.3, 0.0, -0.5), f.at(side * 1.3, 0.0, -0.2), 0.05, rgb(SHADED), false)
+        }
+    }
+    freeski.rig.girder(mut m, f.at(-1.38, 0.0, 1.05), f.at(1.38, 0.0, 1.05), thin.0, thin.1, steel, true)
+    freeski.rig.cushion(mut m, f.at(-1.36, 0.0, 1.1), f.at(1.36, 0.0, 1.1), thin.0, 0.06, 1.2)
+    if fine { freeski.rig.bar(mut m, f.at(0.0, 0.0, 1.1), f.at(0.0, 0.0, 1.24), 0.03, rgb(freeski.rig.DARK), false) }
+}
+
+/// Four wheels under the uphill rope and two under the other.
+fn paint_wheels(mut m: freeski.mesh.Mesh, f: freeski.rig.Frame, side: f32, fine: bool) {
+    let axle = -freeski.scenery.rope_drop(.TBar, side) - WHEEL
+    let wheels: u64 = if side > 0.0 { 4 } else { 2 }
+    let reach = (wheels - 1).to_f32() * 0.25
+    let inner = side * (freeski.scenery.TBAR_GAUGE - 0.1)
+    let ink = rgb(SHADED)
+    freeski.rig.bar(mut m, f.at(inner, -reach, axle), f.at(inner, reach, axle), 0.05, ink, false)
+    freeski.rig.bar(mut m, f.at(side * 1.45, 0.0, -0.12), f.at(inner, 0.0, axle), 0.07, ink, false)
+    for k in 0..wheels {
+        freeski.rig.wheel(mut m, f, f.at(side * freeski.scenery.TBAR_GAUGE, k.to_f32() * 0.5 - reach, axle), WHEEL, fine)
+    }
+}
+
+/// The ladder beside the post, away from the riders.
+fn paint_ladder(mut m: freeski.mesh.Mesh, f: freeski.rig.Frame, tall: f32) {
+    let ink = rgb(0x8d9ba8)
+    let (near, far) = (-POST.0 - 0.04, -POST.0 - 0.34)
+    for part in 0..4u64 {
+        let (low, high) = (0.1 - tall + part.to_f32() * (tall + 0.1) * 0.25, 0.1 - tall + (part.to_f32() + 1.0) * (tall + 0.1) * 0.25)
+        for x in [near, far] { freeski.world.beam(mut m, f.at(x, 0.0, low), f.at(x, 0.0, high), 0.045, ink, 1.2) }
+    }
+    for k in 1..(tall / RUNG_GAP).to_u64() {
+        let z = k.to_f32() * RUNG_GAP - tall
+        freeski.world.beam(mut m, f.at(near, 0.0, z), f.at(far, 0.0, z), freeski.rig.thick(m, f.at(near, 0.0, z), 0.03), ink, 1.2)
+    }
+}
+
+/// The cable down the uphill face to the red emergency stop.
+fn paint_stop(mut m: freeski.mesh.Mesh, f: freeski.rig.Frame, tall: f32) {
+    let face = POST.1 + 0.02
+    if f.ahead.dot(m.cam.eye.sub(f.at(0.0, face, 0.0))) <= 0.0 { return }
+    let z = 1.6 - tall
+    for k in 0..4u64 {
+        let (low, high) = (z * (1.0 - k.to_f32() * 0.25), z * (0.75 - k.to_f32() * 0.25))
+        freeski.world.beam(mut m, f.at(0.1, face, low), f.at(0.1, face, high), 0.035, rgb(freeski.rig.DARK), 1.25)
+    }
+    m.quad(f.at(0.0, face, z), f.at(0.36, face, z), f.at(0.36, face, z + 0.22), f.at(0.0, face, z + 0.22), rgb(0xe23a24), 1.4)
+    m.limb(f.at(0.2, face, z - 0.1), f.at(0.2, face + 0.08, z - 0.1), 0.05, 0.05, rgb(0xd42a1c), 1.4)
+}
+
+/// The curved arm from the rope, bulging away from the masts, and the drum it carries. Returns where the cord leaves.
+fn paint_arm(mut m: freeski.mesh.Mesh, rope: freeski.space.V3, out: freeski.space.V3) -> freeski.space.V3 {
+    let ink = rgb(freeski.rig.DARK)
+    let width = freeski.rig.thick(m, rope, 0.045)
+    let bends: [(f32, f32); 5] = [(0.0, 0.0), (0.13, -0.18), (0.13, -0.6), (0.04, -0.75), (-0.06, -0.8)]
+    let from = rope
+    for (x, z) in bends {
+        let to = rope.add(out.times(x)).add(UP.times(z))
+        freeski.world.beam(mut m, from, to, width, ink, 1.0)
+        from = to
+    }
+    let drum = rope.add(out.times(-0.06)).add(UP.times(-0.95))
+    m.limb(drum.sub(out.times(0.07)), drum.add(out.times(0.07)), 0.16, 0.16, rgb(0x55585c), 1.05)
+    drum
+}
+
+/// The bar itself, across the line, with its ends turned up.
+fn paint_bar(mut m: freeski.mesh.Mesh, at: freeski.space.V3, out: freeski.space.V3) {
+    let ink = rgb(0x23252a)
+    let width = freeski.rig.thick(m, at, 0.06)
+    let (a, b) = (at.sub(out.times(0.45)), at.add(out.times(0.45)))
+    freeski.world.beam(mut m, a, b, width, ink, 1.0)
+    freeski.world.beam(mut m, a, a.sub(out.times(0.14)).add(UP.times(0.05)), width, ink, 1.0)
+    freeski.world.beam(mut m, b, b.add(out.times(0.14)).add(UP.times(0.05)), width, ink, 1.0)
+}
+
+/// A hanger with its bar wound up under the drum.
+pub fn paint_free(mut m: freeski.mesh.Mesh, rope: freeski.space.V3, out: freeski.space.V3) {
+    let drum = paint_arm(mut m, rope, out)
+    let end = freeski.space.v3(drum.x, drum.y, rope.z - HANG)
+    freeski.world.beam(mut m, drum, end, freeski.rig.thick(m, end, 0.045), rgb(freeski.rig.DARK), 1.0)
+    paint_bar(mut m, end, out)
+}
+
+/// A hanger in use: the cord runs from the drum to the blue stem of the bar behind the riders.
+pub fn paint_pulled(mut m: freeski.mesh.Mesh, rope: freeski.space.V3, seat: freeski.space.V3, out: freeski.space.V3) {
+    let drum = paint_arm(mut m, rope, out)
+    let grip = seat.add(drum.sub(seat).unit().times(1.1))
+    freeski.world.cord(mut m, drum, grip, 0.02, rgb(freeski.rig.DARK), 1.0, 230.0)
+    freeski.world.beam(mut m, grip, seat, freeski.rig.thick(m, seat, 0.05), rgb(0x4f9cc4), 1.0)
+    paint_bar(mut m, seat, out)
+}

@@ -1,0 +1,1014 @@
+/// Draws the skier in three dimensions.
+namespace freeski.figure
+
+/// How many metres nearer the skier sorts than the snow and trees around it.
+const LIFT: f32 = 3.0
+const THIGH: f32 = 0.45
+const SHIN: f32 = 0.43
+const UPPER_ARM: f32 = 0.29
+const FOREARM: f32 = 0.27
+const SPINE: f32 = 0.46
+/// Seconds from a fall until the skier rides again.
+const FALL: f32 = 1.7
+/// Roll of the skis in the hardest turn, in radians.
+const EDGE: f32 = 0.78
+
+fn v3(x: f32, y: f32, z: f32) -> freeski.space.V3 { freeski.space.v3(x, y, z) }
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+const DARK: u32 = 0x20242e
+const STEEL: u32 = 0xc3cad6
+
+/// The body's own axes around the feet: x right, y forward and z up.
+@derive(Copy)
+struct Frame { at: freeski.space.V3, right: freeski.space.V3, ahead: freeski.space.V3, up: freeski.space.V3 }
+
+fn Frame.out(f: Frame, p: freeski.space.V3) -> freeski.space.V3 {
+    f.at.add(f.right.times(p.x)).add(f.ahead.times(p.y)).add(f.up.times(p.z))
+}
+
+/// `v` turned by `angle` around the unit vector `axis`.
+fn turned(v: freeski.space.V3, axis: freeski.space.V3, angle: f32) -> freeski.space.V3 {
+    let (s, c) = std.f32.sin_cos(angle)
+    v.times(c).add(axis.cross(v).times(s)).add(axis.times(axis.dot(v) * (1.0 - c)))
+}
+
+/// Which way the skier slides over braking skis: 1 straight to their right and -1 to their left.
+fn slide(r: freeski.ride.Ride) -> f32 { -std.f32.sin(r.skid) * std.f32.smoothstep(1.0, 5.0, std.f32.hypot(r.vel.x, r.vel.y)) }
+
+/// Compass direction of the skis, turned across the travel in a brake.
+fn skis_facing(r: freeski.ride.Ride) -> f32 { r.facing() + r.skid }
+
+/// Lean toward the body's own right side, into a turn and against a skid.
+fn own_lean(r: freeski.ride.Ride) -> f32 {
+    let lean = std.f32.clamp(r.lean - slide(r) * 0.75, -1.0, 1.0)
+    if r.switched { -lean } else { lean }
+}
+
+/// `v` turned to the right by `angle` around the body's long axis.
+fn yawed(v: freeski.space.V3, angle: f32) -> freeski.space.V3 {
+    let (s, c) = std.f32.sin_cos(angle)
+    v3(v.x * c + v.y * s, v.y * c - v.x * s, v.z)
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// How far the ride is into each kind of movement, from 0 to 1.
+@derive(Copy)
+struct Phase {
+    /// Free of the snow, fading in after take-off and out before touchdown.
+    air: f32 = 0.0
+    /// Springing off the snow.
+    pop: f32 = 0.0
+    /// Curled up in a flip.
+    ball: f32 = 0.0
+    /// Speed of the flip: 1 is fast backwards and -1 fast forwards.
+    over: f32 = 0.0
+    grab: f32 = 0.0
+    /// Seconds since a fall began.
+    fallen: f32 = 0.0
+    loose: f32 = 0.0
+    /// Lying still, before getting up.
+    rest: f32 = 0.0
+    /// Back on the skis after a fall.
+    risen: f32 = 0.0
+    /// Turned in the fall to face down the slope.
+    faced: f32 = 0.0
+}
+
+fn phase(r: freeski.ride.Ride, ground: freeski.space.V3) -> Phase {
+    let s = Phase {}
+    if r.crash_left > 0.0 {
+        s.fallen = std.f32.max(FALL - r.crash_left, 0.0)
+        s.loose = std.f32.smoothstep(0.0, 0.22, s.fallen)
+        s.rest = std.f32.smoothstep(0.75, 1.1, s.fallen)
+        s.risen = std.f32.smoothstep(1.2, FALL, s.fallen)
+        s.faced = std.f32.smoothstep(0.1, 1.1, s.fallen)
+    }
+    // A fall on landing starts from the pose in the air.
+    let crashed = !r.airborne && r.crash_left > 0.0 && r.air_time > 0.0
+    if !r.airborne && !crashed { return s }
+    let climb = r.vel.dot(ground)
+    // Time until the skier falls back to the slope below, had the jump begun on it.
+    let left = if crashed { 0.0 } else { r.air_time + 2.0 * climb / (9.81 * ground.z) }
+    let upright = std.f32.smoothstep(0.55, 0.95, std.f32.cos(r.flip))
+    let ready = (1.0 - std.f32.smoothstep(0.16, 0.5, left)) * upright
+    let off = 1.0 - ready
+    s.air = std.f32.smoothstep(0.0, 0.3, r.air_time) * off
+    s.pop = std.f32.smoothstep(0.0, 0.1, r.air_time) * (1.0 - std.f32.smoothstep(0.14, 0.42, r.air_time)) * off
+    s.over = std.f32.clamp(r.flip_rate / 5.0, -1.0, 1.0)
+    let past = std.f32.abs(r.flip)
+    let turn = past - std.f32.TAU * std.f32.floor(past / std.f32.TAU)
+    let whole = std.f32.max(std.f32.smoothstep(4.0, 5.8, turn), 1.0 - std.f32.smoothstep(0.0, 1.0, turn))
+    let falling = if crashed { 1.0 } else { 1.0 - std.f32.smoothstep(-2.0, 1.5, climb) }
+    s.ball = std.f32.smoothstep(1.5, 4.5, std.f32.abs(r.flip_rate)) * std.f32.smoothstep(0.1, 1.2, past) * (1.0 - whole * falling) * off
+    s.grab = holding(r) * off
+    s
+}
+
+/// How firmly a hand holds the ski: fading in as the grab is held, and out as the legs stretch after it.
+fn holding(r: freeski.ride.Ride) -> f32 {
+    if !(r.grab is .None) { return std.f32.smoothstep(0.0, 0.2, r.grab_time) * std.f32.smoothstep(0.3, 0.7, r.crouch) }
+    if r.best_grab is .None { return 0.0 }
+    // A flip alone also bends the legs, up to as much as a grab does.
+    let bent = 0.25 + 0.65 * std.f32.min(std.f32.abs(r.flip_rate) / 7.0, 1.0)
+    std.f32.smoothstep(0.4, 1.0, (r.crouch - bent) / std.f32.max(0.88 - bent, 0.02))
+}
+
+/// The way down the slope as an angle to the right of the body, and how much the slope matters.
+fn downhill(r: freeski.ride.Ride, ground: freeski.space.V3) -> (f32, f32) {
+    let steep = std.f32.hypot(ground.x, ground.y)
+    if steep < 0.001 { return (0.0, 0.0) }
+    (freeski.space.wrap(std.f32.atan2(ground.x, ground.y) - skis_facing(r)), std.f32.smoothstep(0.03, 0.25, steep))
+}
+
+/// How far a fall has rolled the body over forwards or backwards, ending in a whole turn.
+fn tumbled(flip: f32, fallen: f32) -> f32 {
+    let turns = flip / std.f32.TAU
+    let end = if flip > 0.3 { std.f32.ceil(turns + 0.12) } else { std.f32.floor(turns - 0.12) }
+    mix(flip, end * std.f32.TAU, std.f32.smoothstep(0.0, 1.0, fallen))
+}
+
+/// Roll toward the body's own right side.
+fn rolled(r: freeski.ride.Ride, s: Phase) -> f32 {
+    let bank = own_lean(r) * EDGE + std.f32.clamp(r.spin_rate, -7.0, 7.0) * 0.02 * s.air
+    bank * (1.0 - s.loose) + s.risen * own_lean(r) * EDGE + 1.2 * (std.f32.smoothstep(0.35, 0.95, s.fallen) - s.risen)
+}
+
+/// Places the pose in the world: feet on the snow, or turning about its centre of mass in the air.
+fn frame(r: freeski.ride.Ride, ground: freeski.space.V3, s: Phase, p: Pose) -> Frame {
+    let fallen = s.fallen > 0.0
+    let up = ground.toward(v3(0.0, 0.0, 1.0), s.air * (1.0 - s.loose)).unit()
+    let (aside, steep) = downhill(r, ground)
+    let turn = if steep > 0.0 { (aside + r.skid) * s.faced } else { 0.0 }
+    let flat = freeski.space.compass(skis_facing(r) + turn)
+    let ahead = flat.sub(up.times(flat.dot(up))).unit()
+    let right = ahead.cross(up).unit()
+    let roll = rolled(r, s)
+    up = turned(up, ahead, roll)
+    right = turned(right, ahead, roll)
+    let tilt = if fallen { tumbled(r.flip, s.fallen) } else { r.flip }
+    let still = Frame { at: r.pos, right, ahead, up }
+    let body = Frame { at: r.pos, right, ahead: turned(ahead, right, tilt), up: turned(up, right, tilt) }
+    let planted = (1.0 - s.air) * (1.0 - s.loose) * std.f32.smoothstep(0.4, 0.9, std.f32.cos(r.flip))
+    let pivot = p.balance().times(1.0 - planted)
+    body.at = still.out(pivot).sub(body.way(pivot))
+    if fallen { body.at = body.at.sub(ground.times(p.lowest(body, r.pos, ground) * s.loose * (1.0 - s.risen))) }
+    body
+}
+
+/// Joint positions in the body's own axes; index 0 is left and 1 is right.
+struct Pose {
+    hip: freeski.space.V3
+    chest: freeski.space.V3
+    head: freeski.space.V3
+    feet: [freeski.space.V3; 2]
+    hands: [freeski.space.V3; 2]
+    /// The way each pole points from its hand.
+    poles: [freeski.space.V3; 2]
+    /// Turn of each ski, positive to the right, and rise of its tip per metre.
+    yaw: [f32; 2] = [0.0, 0.0]
+    pitch: f32 = 0.0
+    /// Turn of the shoulders against the hips, positive to the right.
+    twist: f32 = 0.0
+    /// The head against the body: back, to the right, and tipped to the right.
+    nod: f32 = 0.0
+    look: f32 = 0.0
+    tip: f32 = 0.0
+}
+
+fn sided(i: u64) -> f32 { if i == 0 { -1.0 } else { 1.0 } }
+
+/// A pose with the spine bent `bend` forward and `side` to the right, both hands `reach` from the chest and the
+/// feet `foot` from the middle; their `x` points away from the body.
+fn shaped(hip: freeski.space.V3, bend: f32, side: f32, reach: freeski.space.V3, foot: freeski.space.V3, pole: freeski.space.V3) -> Pose {
+    let ((s, c), (side_s, side_c)) = (std.f32.sin_cos(bend), std.f32.sin_cos(side))
+    let chest = hip.add(v3(side_s, s * side_c, c * side_c).times(SPINE))
+    let (hs, hc) = std.f32.sin_cos(bend * 0.45)
+    let left = v3(-1.0, 1.0, 1.0)
+    Pose {
+        hip, chest, head: chest.add(v3(side_s * 0.1, hs * 0.245 + 0.02, hc * 0.245))
+        feet: [times_each(foot, left), foot], hands: [chest.add(times_each(reach, left)), chest.add(reach)]
+        poles: [times_each(pole, left), pole]
+    }
+}
+
+fn times_each(a: freeski.space.V3, b: freeski.space.V3) -> freeski.space.V3 { v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+
+fn both(a: [freeski.space.V3; 2], b: [freeski.space.V3; 2], t: f32) -> [freeski.space.V3; 2] { [a[0].toward(b[0], t), a[1].toward(b[1], t)] }
+
+/// The pose `t` of the way from one to another, keeping the length of the back.
+fn Pose.toward(a: Pose, b: Pose, t: f32) -> Pose {
+    let hip = a.hip.toward(b.hip, t)
+    let chest = hip.add(a.chest.sub(a.hip).toward(b.chest.sub(b.hip), t).unit().times(SPINE))
+    Pose {
+        hip, chest, head: chest.add(a.head.sub(a.chest).toward(b.head.sub(b.chest), t))
+        feet: both(a.feet, b.feet, t), hands: both(a.hands, b.hands, t), poles: both(a.poles, b.poles, t)
+        yaw: [mix(a.yaw[0], b.yaw[0], t), mix(a.yaw[1], b.yaw[1], t)], pitch: mix(a.pitch, b.pitch, t)
+        twist: mix(a.twist, b.twist, t), nod: mix(a.nod, b.nod, t), look: mix(a.look, b.look, t), tip: mix(a.tip, b.tip, t)
+    }
+}
+
+/// The centre of mass, with boots and skis.
+fn Pose.balance(p: Pose) -> freeski.space.V3 {
+    p.hip.times(0.36).add(p.chest.times(0.34)).add(p.head.times(0.08)).add(p.feet[0].add(p.feet[1]).times(0.11))
+}
+
+/// Height of the pose's lowest point over the plane through `at`.
+fn Pose.lowest(p: Pose, f: Frame, at: freeski.space.V3, n: freeski.space.V3) -> f32 {
+    let low: f32 = 1000.0
+    for (joint, radius) in [(p.hip, 0.15f32), (p.chest, 0.15), (p.head, 0.14), (p.hands[0], 0.05), (p.hands[1], 0.05)] {
+        low = std.f32.min(low, f.out(joint).sub(at).dot(n) - radius)
+    }
+    for i in 0..2u64 {
+        let b = board(f, p.feet[i], p.yaw[i], p.pitch)
+        for (y, rise) in [(-0.88f32, 0.1f32), (-0.5, 0.0), (0.6, 0.0), (0.97, 0.12)] { low = std.f32.min(low, b.out(v3(0.0, y, rise)).sub(at).dot(n)) }
+    }
+    low
+}
+
+/// Standing on the snow, from upright through a deep crouch to a tuck.
+fn riding(r: freeski.ride.Ride, ground: freeski.space.V3, s: Phase) -> Pose {
+    let low = std.f32.clamp(r.crouch, 0.0, 1.0)
+    let lean = own_lean(r)
+    let hard = std.f32.abs(lean)
+    let tuck = std.f32.smoothstep(0.64, 1.0, low)
+    let pace = std.f32.smoothstep(2.0, 24.0, r.speed()) * (1.0 - tuck * 0.6)
+    let shake = (std.f32.sin(r.time * 13.0) + 0.7 * std.f32.sin(r.time * 21.3 + 1.0)) * 0.008 * pace
+    let hip = v3(lean * 0.06, mix(-0.1, -0.25, std.f32.smoothstep(0.0, 0.6, low)), mix(0.93, 0.56, low * (1.5 - 0.5 * low)) - hard * 0.12 + shake)
+    let bend = 0.36 + 0.42 * low + 0.58 * tuck + std.f32.sin(r.time * 6.1) * 0.015 * pace
+    let hands = v3(0.43, 0.3, -0.2).toward(v3(0.15, 0.42, -0.06), tuck)
+    let p = shaped(hip, bend, -lean * 0.5, hands, v3(mix(0.16, 0.15, tuck), 0.0, 0.0), v3(0.2, -0.74, -0.6).toward(v3(0.36, -0.94, 0.02), tuck))
+    let (aside, steep) = downhill(r, ground)
+    let back = (1.0 - std.f32.cos(r.spin + if r.switched { std.f32.PI } else { 0.0 })) * 0.5 * (1.0 - s.faced)
+    let sideways = slide(r) * if r.switched { -1.0 } else { 1.0 }
+    p.twist = (0.5 * std.f32.sin(aside * (1.0 - s.faced)) * steep * (1.0 - std.f32.abs(sideways)) + 0.7 * sideways) * (1.0 - tuck) * (1.0 - back) - lean * 0.12 - back * 0.4
+    p.look = p.twist * 1.3 - back * 0.75 + sideways * (1.0 - back) * 0.4
+    p.tip = -lean * EDGE * 0.6
+    p.nod = -0.08 + tuck * 0.1
+    let slope = std.f32.tan(lean * EDGE)
+    let across = std.f32.abs(std.f32.sin(r.spin)) * (1.0 - s.faced)
+    for i in 0..2u64 {
+        let side = sided(i)
+        let inside = std.f32.max(side * lean, 0.0)
+        p.feet[i] = v3(p.feet[i].x, inside * 0.1, p.feet[i].x * slope)
+        let sway = std.f32.sin(r.time * 7.3 + side) * 0.012 * pace
+        p.hands[i] = p.hands[i].add(v3(side * (across * 0.16 - std.f32.max(-side * lean, 0.0) * 0.07), inside * 0.1 - across * 0.12, inside * 0.08 - std.f32.max(-side * lean, 0.0) * 0.2 + across * 0.16 + sway))
+        // Keeps the point of the pole over the snow.
+        let clear = (0.08 + slope * (p.hands[i].x + p.poles[i].x) - p.hands[i].z) / 0.95
+        p.poles[i].z = std.f32.max(p.poles[i].z, clear)
+    }
+    p
+}
+
+/// Hanging in the air: knees drawn up, arms out for balance and the shoulders ahead of the spin.
+fn floating(r: freeski.ride.Ride, s: Phase) -> Pose {
+    let wind = std.f32.clamp(r.spin_rate / 6.0, -1.0, 1.0)
+    let quick = std.f32.abs(wind)
+    let p = shaped(v3(0.0, -0.13, 0.84), 0.5, 0.0, v3(mix(0.54, 0.36, quick), mix(0.2, 0.26, quick), mix(-0.04, -0.16, quick)), v3(0.15, 0.06, 0.17), v3(0.34, -0.78, -0.52))
+    p.yaw = [-0.04, 0.04]
+    p.pitch = 0.05
+    p.twist = wind * 0.42
+    p.look = wind * 0.85
+    for i in 0..2u64 {
+        let lead = sided(i) * wind
+        p.hands[i] = p.hands[i].add(v3(0.0, -lead * 0.14, std.f32.sin(r.air_time * 5.0 + sided(i)) * 0.03 + lead * 0.06))
+    }
+    let spring = shaped(v3(0.0, -0.02, 0.95), 0.16, 0.0, v3(0.4, 0.34, -0.02), v3(0.15, 0.0, 0.0), v3(0.25, -0.8, -0.5))
+    let ball = shaped(v3(0.0, -0.2, 0.72), 0.8, 0.0, v3(0.29, 0.25, -0.35), v3(0.13, 0.16, 0.26), v3(0.34, -0.92, 0.1))
+    ball.pitch = 0.06
+    p = p.toward(spring, s.pop).toward(ball, s.ball)
+    p.nod += if s.over > 0.0 { s.over * 0.6 } else { s.over * 0.45 }
+    p
+}
+
+/// Holding a ski with one hand; the other arm balances.
+fn grabbing(r: freeski.ride.Ride) -> Pose {
+    let grab = if r.grab is .None { r.best_grab } else { r.grab }
+    let (lift, back, bend) = match grab {
+        .None | .Safety => (0.3f32, 0.12f32, 0.85f32)
+        .Mute => (0.3f32, 0.14f32, 1.0f32)
+        .Tail => (0.22f32, -0.05f32, -0.12f32)
+        .Japan => (0.24f32, -0.3f32, 0.35f32)
+    }
+    let p = shaped(v3(0.0, -0.22, 0.66), bend, 0.0, v3(0.62, 0.1, 0.06), v3(0.15, back, lift), v3(0.35, -0.75, -0.6))
+    match grab {
+        .None => {}
+        .Safety => p.hands[1] = p.feet[1].add(v3(0.12, 0.02, 0.06))
+        .Mute => { p.yaw = [0.24, -0.24]; p.hands[1] = p.feet[0].add(v3(0.1, 0.42, 0.06)) }
+        .Tail => { p.pitch = -0.55; p.hands[1] = p.feet[1].add(v3(0.04, -0.62, 0.4)) }
+        .Japan => { p.pitch = -0.45; p.hands[0] = p.feet[0].add(v3(-0.1, 0.05, 0.08)) }
+    }
+    p
+}
+
+/// Limbs thrown about in a fall.
+fn flailing(s: Phase) -> Pose {
+    let (a, b) = (std.f32.sin(s.fallen * 11.0), std.f32.sin(s.fallen * 8.3 + 1.3))
+    let p = shaped(v3(0.0, -0.12, 0.74), 0.75 + 0.3 * b, 0.2 * a, v3(0.44, 0.2, 0.05), v3(0.24, 0.1, 0.12), v3(0.5, -0.7, -0.3))
+    p.feet = [v3(-0.26, 0.16 + 0.12 * a, 0.12 + 0.08 * b), v3(0.24, -0.04 - 0.12 * b, 0.12 + 0.08 * a)]
+    p.hands = [p.hands[0].add(v3(-0.05, 0.16 * b, 0.2 * a)), p.hands[1].add(v3(0.0, -0.18 * a, 0.2 * b))]
+    p.yaw = [-0.28 - 0.12 * a, 0.22 + 0.12 * b]
+    p.twist = 0.3 * a
+    p.nod = -0.2 + 0.2 * b
+    p.look = 0.25 * a
+    p
+}
+
+/// Lying on the right hip with bent knees, propped up on one hand.
+fn lying() -> Pose {
+    let p = shaped(v3(0.0, -0.22, 0.56), 0.5, -0.5, v3(0.36, 0.26, -0.24), v3(0.15, 0.16, 0.1), v3(0.2, -0.95, -0.1))
+    p.hands[1] = p.chest.add(v3(0.46, 0.12, -0.12))
+    p.tip = -0.4
+    p.nod = -0.1
+    p
+}
+
+fn pose(r: freeski.ride.Ride, ground: freeski.space.V3, s: Phase) -> Pose {
+    let p = riding(r, ground, s)
+    if s.air > 0.0 { p = p.toward(floating(r, s), std.f32.max(s.air, s.pop)) }
+    if s.grab > 0.0 {
+        let hold = grabbing(r)
+        hold.nod = p.nod * 0.6
+        hold.look = p.look * 0.6
+        p = p.toward(hold, s.grab)
+    }
+    if s.fallen > 0.0 { p = p.toward(flailing(s), s.loose).toward(lying(), s.rest).toward(riding(r, ground, s), s.risen) }
+    move p
+}
+
+/// The middle joint and the reachable end of a limb from `a` toward `b`, bending toward `pole`.
+fn reach(a: freeski.space.V3, b: freeski.space.V3, first: f32, second: f32, pole: freeski.space.V3) -> (freeski.space.V3, freeski.space.V3) {
+    let way = b.sub(a).unit()
+    let far = std.f32.clamp(b.sub(a).length(), std.f32.abs(first - second) + 0.02, (first + second) * 0.995)
+    let along = (first * first - second * second + far * far) / (2.0 * far)
+    let off = std.f32.max(first * first - along * along, 0.0).sqrt()
+    let side = pole.sub(way.times(pole.dot(way))).unit()
+    (a.add(way.times(along)).add(side.times(off)), a.add(way.times(far)))
+}
+
+/// How the surface of a part looks: `sides` around it, `square` below one for a boxier outline,
+/// `phase` to vary its folds, `gloss` for the highlight and `lift` in metres for sorting.
+@derive(Copy)
+struct Skin { sides: u64 = 14, square: f32 = 1.0, phase: f32 = 0.0, gloss: f32 = 0.0, lift: f32 = 0.0 }
+
+/// One cross-section of a part. `u` and `v` are unit vectors, right-handed with the way to the next ring.
+/// `fold` is the depth of the creases, `along` the place on the cloth and `ink` the colour up to the next ring.
+/// `sink` sorts the ring that many metres farther away, for ends hidden inside another part.
+@derive(Copy)
+struct Ring {
+    at: freeski.space.V3
+    u: freeski.space.V3
+    v: freeski.space.V3
+    wide: f32
+    deep: f32
+    fold: f32 = 0.0
+    dim: f32 = 1.0
+    along: f32 = 0.0
+    sink: f32 = 0.0
+    ink: u32
+}
+
+/// Light on one point: a factor for the ink and white added on top.
+@derive(Copy)
+struct Light { k: f32, add: f32 }
+
+fn Light.on(l: Light, ink: ui.Color) -> ui.Color {
+    let add = l.add * ink.a
+    ui.Color { r: ink.r * l.k + add, g: ink.g * l.k + add, b: ink.b * (l.k * 0.9 + 0.1) + add * 1.1, a: ink.a }
+}
+
+fn Light.toward(a: Light, b: Light, t: f32) -> Light { Light { k: mix(a.k, b.k, t), add: mix(a.add, b.add, t) } }
+
+/// Soft light from sun and sky, with a pale edge where cloth turns away from the camera.
+fn light(cam: freeski.mesh.Camera, p: freeski.space.V3, n: freeski.space.V3, gloss: f32, dim: f32) -> Light {
+    let to = cam.eye.sub(p).unit()
+    let sun = freeski.mesh.sun()
+    let warm = std.f32.max((n.dot(sun) + 0.25) / 1.25, 0.0)
+    let edge = 1.0 - std.f32.max(n.dot(to), 0.0)
+    let shine = std.f32.max(n.dot(to.add(sun).unit()), 0.0)
+    for _ in 0..4u64 { shine *= shine }
+    let rim = edge * edge * edge
+    Light { k: dim * (0.33 + 0.6 * warm + 0.1 * n.z + 0.08 * rim), add: dim * (0.008 * warm + 0.02 * rim + gloss * shine) }
+}
+
+/// The skinned surface through a row of rings, kept so details can be laid on it.
+struct Shell { at: Vec<freeski.space.V3>, lit: Vec<Light>, sink: Vec<f32>, sides: u64, rings: u64, lift: f32 }
+
+/// How far the cloth stands out from its ring at `angle`.
+fn crease(r: Ring, phase: f32, sin: f32, cos: f32) -> f32 {
+    if r.fold == 0.0 { return 0.0 }
+    let slant = std.f32.sin(r.along * 62.0 + 2.9 * (cos * std.f32.cos(phase) + sin * std.f32.sin(phase)) + phase * 3.0)
+    let cross = std.f32.sin(r.along * 27.0 - 2.6 * sin + 1.4 * cos + phase * 5.0)
+    r.fold * (slant * (0.5 + 0.5 * cross) + 0.45 * cross)
+}
+
+/// Draws a smooth surface through `rings`, open at both ends.
+fn loft(mut m: freeski.mesh.Mesh, rings: [Ring], skin: Skin) -> Shell {
+    let n = skin.sides
+    let turn: Vec<(f32, f32, f32, f32)> = Vec.with_capacity(n)
+    for s in 0..n {
+        let (sin, cos) = std.f32.sin_cos(s.to_f32() * std.f32.TAU / n.to_f32())
+        turn.push((sin, cos, boxed(sin, skin.square), boxed(cos, skin.square)))
+    }
+    let at: Vec<freeski.space.V3> = Vec.with_capacity(rings.len() * n)
+    for r in rings {
+        for (sin, cos, y, x) in turn {
+            let out = crease(r, skin.phase, sin, cos)
+            at.push(r.at.add(r.u.times(x * (r.wide + out))).add(r.v.times(y * (r.deep + out))))
+        }
+    }
+    let lit: Vec<Light> = Vec.with_capacity(at.len())
+    for j in 0..rings.len() {
+        let (below, above) = (if j == 0 { 0 } else { j - 1 }, std.num.min(j + 1, rings.len() - 1))
+        for s in 0..n {
+            let around = at[j * n + (s + 1) % n].sub(at[j * n + (s + n - 1) % n])
+            let up = at[above * n + s].sub(at[below * n + s])
+            lit.push(light(m.cam, at[j * n + s], around.cross(up).unit(), skin.gloss, rings[j].dim))
+        }
+    }
+    let sink: Vec<f32> = Vec.with_capacity(rings.len())
+    for r in rings { sink.push(r.sink) }
+    let shell = Shell { at: move at, lit: move lit, sink: move sink, sides: n, rings: rings.len(), lift: skin.lift }
+    for j in 0..rings.len() - 1 {
+        let ink = rgb(rings[j].ink)
+        for s in 0..n { shell.cell(mut m, j, s, ink) }
+    }
+    move shell
+}
+
+fn boxed(x: f32, power: f32) -> f32 {
+    if power == 1.0 { return x }
+    let y = std.f32.pow(std.f32.abs(x), power)
+    if x < 0.0 { -y } else { y }
+}
+
+fn quad(mut m: freeski.mesh.Mesh, p: [freeski.space.V3; 4], l: [Light; 4], ink: ui.Color, depth: f32) {
+    if p[2].sub(p[0]).cross(p[3].sub(p[1])).dot(m.cam.eye.sub(p[0].toward(p[2], 0.5))) <= 0.0 { return }
+    let (a, b, c, d) = (l[0].on(ink), l[1].on(ink), l[2].on(ink), l[3].on(ink))
+    m.facet(p[0], p[1], p[2], a, b, c, depth)
+    m.facet(p[0], p[2], p[3], a, c, d, depth)
+}
+
+fn Shell.cell(s: Shell, mut m: freeski.mesh.Mesh, j: u64, k: u64, ink: ui.Color) {
+    let (a, b) = (j * s.sides + k, j * s.sides + (k + 1) % s.sides)
+    let (c, d) = (b + s.sides, a + s.sides)
+    quad(mut m, [s.at[a], s.at[b], s.at[c], s.at[d]], [s.lit[a], s.lit[b], s.lit[c], s.lit[d]], ink, s.depth(m, j, k))
+}
+
+/// Sorting depth of the cell between rings `j` and `j + 1` and sides `k` and `k + 1`.
+fn Shell.depth(s: Shell, m: freeski.mesh.Mesh, j: u64, k: u64) -> f32 {
+    let (a, b) = (j * s.sides + k, j * s.sides + (k + 1) % s.sides)
+    m.depth(s.at[a].toward(s.at[b + s.sides], 0.5).toward(s.at[b].toward(s.at[a + s.sides], 0.5), 0.5), LIFT + s.lift - s.sink[j])
+}
+
+/// The surface `j` rings up and `k` sides around, both with fractions.
+fn Shell.spot(s: Shell, j: f32, k: f32) -> (freeski.space.V3, Light) {
+    let row = std.num.min(j.to_u64(), s.rings - 2)
+    let side = k.to_u64()
+    let (t, w) = (j - row.to_f32(), k - side.to_f32())
+    let (a, b) = (row * s.sides + side % s.sides, row * s.sides + (side + 1) % s.sides)
+    let (c, d) = (b + s.sides, a + s.sides)
+    (s.at[a].toward(s.at[b], w).toward(s.at[d].toward(s.at[c], w), t), s.lit[a].toward(s.lit[b], w).toward(s.lit[d].toward(s.lit[c], w), t))
+}
+
+/// Lays `ink` on the surface between two rings and two sides; sides may run past a full turn.
+fn Shell.patch(s: Shell, mut m: freeski.mesh.Mesh, rows: (f32, f32), sides: (f32, f32), ink: ui.Color) {
+    for j in rows.0.to_u64()..std.f32.ceil(rows.1).to_u64() {
+        let (j0, j1) = (std.f32.max(rows.0, j.to_f32()), std.f32.min(rows.1, j.to_f32() + 1.0))
+        for k in sides.0.to_u64()..std.f32.ceil(sides.1).to_u64() {
+            let (k0, k1) = (std.f32.max(sides.0, k.to_f32()), std.f32.min(sides.1, k.to_f32() + 1.0))
+            let ((a, la), (b, lb)) = (s.spot(j0, k0), s.spot(j0, k1))
+            let ((c, lc), (d, ld)) = (s.spot(j1, k1), s.spot(j1, k0))
+            quad(mut m, [a, b, c, d], [la, lb, lc, ld], ink, s.depth(m, j, k % s.sides) - 0.004)
+        }
+    }
+}
+
+/// Measurements of a part at the place `at` along its spine.
+@derive(Copy)
+struct Key { at: f32, wide: f32, deep: f32, fold: f32 = 0.0, dim: f32 = 1.0 }
+
+fn measure(keys: [Key], at: f32) -> Key {
+    let i: u64 = 1
+    while i + 1 < keys.len() && keys[i].at < at { i += 1 }
+    let (a, b) = (keys[i - 1], keys[i])
+    let t = std.f32.smoothstep(a.at, b.at, at)
+    Key { at, wide: mix(a.wide, b.wide, t), deep: mix(a.deep, b.deep, t), fold: mix(a.fold, b.fold, t), dim: mix(a.dim, b.dim, t) }
+}
+
+/// How much of each segment beside a joint goes into the rounding.
+const EASE: f32 = 0.36
+
+/// The point `t` along a chain of joints, one unit per segment, with rounded corners.
+fn along(joints: [freeski.space.V3], t: f32) -> freeski.space.V3 {
+    let near = std.f32.clamp(std.f32.floor(t + 0.5), 1.0, (joints.len() - 2).to_f32())
+    let i = near.to_u64()
+    let off = t - near
+    if off <= -EASE { return joints[i].toward(joints[i - 1], -off) }
+    if off >= EASE { return joints[i].toward(joints[i + 1], off) }
+    let q = (off + EASE) / (EASE * 2.0)
+    let (a, b) = (joints[i].toward(joints[i - 1], EASE), joints[i].toward(joints[i + 1], EASE))
+    a.toward(joints[i], q).toward(joints[i].toward(b, q), q)
+}
+
+/// Rings along `joints` from the first to the last key, `n` steps, starting with the wide side toward `wide`.
+fn strand(f: Frame, joints: [freeski.space.V3], keys: [Key], wide: freeski.space.V3, n: u64, ink: u32) -> Vec<Ring> {
+    let rings: Vec<Ring> = Vec.with_capacity(n + 3)
+    let (from, to) = (keys[0].at, keys[keys.len() - 1].at)
+    let u = wide
+    for j in 0..=n {
+        let t = mix(from, to, j.to_f32() / n.to_f32())
+        let axis = along(joints, t + 0.02).sub(along(joints, t - 0.02)).unit()
+        u = u.sub(axis.times(u.dot(axis))).unit()
+        let v = axis.cross(u)
+        let k = measure(keys, t)
+        rings.push(Ring { at: f.out(along(joints, t)), u: f.way(u), v: f.way(v), wide: k.wide, deep: k.deep, fold: k.fold, dim: k.dim, along: t * 0.42, ink })
+    }
+    move rings
+}
+
+/// Turns the edge of the cloth inward and closes it with a shadow.
+fn hem(mut rings: Vec<Ring>) {
+    let edge = rings[rings.len() - 1]
+    edge.fold = 0.0
+    edge.dim = 0.3
+    edge.wide *= 0.9
+    edge.deep *= 0.9
+    rings.push(edge)
+    edge.wide = 0.001
+    edge.deep = 0.001
+    rings.push(edge)
+}
+
+/// A direction in the body's axes as a world direction.
+fn Frame.way(f: Frame, d: freeski.space.V3) -> freeski.space.V3 { f.right.times(d.x).add(f.ahead.times(d.y)).add(f.up.times(d.z)) }
+
+/// An egg around `at` with half-axes along the frame's own axes.
+fn egg(mut m: freeski.mesh.Mesh, f: Frame, at: freeski.space.V3, half: freeski.space.V3, ink: u32, skin: Skin) {
+    let steps = skin.sides / 2
+    let rings: Vec<Ring> = Vec.with_capacity(steps + 1)
+    for j in 0..=steps {
+        let (rise, round) = std.f32.sin_cos((j.to_f32() / steps.to_f32() - 0.5) * std.f32.PI)
+        let r = std.f32.max(round, 0.004)
+        rings.push(Ring { at: f.out(at.add(v3(0.0, 0.0, half.z * rise))), u: f.right, v: f.ahead, wide: half.x * r, deep: half.y * r, ink })
+    }
+    let _ = loft(mut m, rings, skin)
+}
+
+/// Outline of a ski from tail to tip: distance ahead of the boot, half width and rise.
+const OUTLINE: [(f32, f32, f32); 16] = [
+    (-0.9, 0.014, 0.12), (-0.88, 0.034, 0.1), (-0.83, 0.05, 0.065), (-0.75, 0.058, 0.028), (-0.62, 0.06, 0.005), (-0.42, 0.055, 0.0), (-0.18, 0.049, 0.0), (0.1, 0.048, 0.0),
+    (0.34, 0.052, 0.0), (0.56, 0.059, 0.0), (0.7, 0.063, 0.008), (0.8, 0.063, 0.033), (0.89, 0.056, 0.075), (0.95, 0.045, 0.115), (0.99, 0.029, 0.148), (1.01, 0.01, 0.165),
+]
+const THICK: f32 = 0.022
+/// Height of the boot sole over the ski.
+const STAND: f32 = 0.03
+
+/// The axes of a ski and its boot: turned and tipped with the foot, origin at the ski's base.
+fn board(f: Frame, foot: freeski.space.V3, yaw: f32, pitch: f32) -> Frame {
+    let (s, c) = std.f32.sin_cos(yaw)
+    let ahead = v3(s, c, pitch).unit()
+    let right = v3(c, -s, 0.0)
+    Frame { at: f.out(foot), right: f.way(right), ahead: f.way(ahead), up: f.way(right.cross(ahead)) }
+}
+
+fn paint_ski(mut m: freeski.mesh.Mesh, b: Frame, ski: freeski.look.Ski) {
+    let (ink, accent) = (rgb(ski.ink), rgb(ski.accent))
+    let above = m.cam.eye.sub(b.at).dot(b.up) > 0.0
+    let lift = LIFT + if above { -0.06 } else { 0.12 }
+    for i in 1..OUTLINE.len() {
+        let (p, q) = (OUTLINE[i - 1], OUTLINE[i])
+        let depth = m.depth(b.out(v3(0.0, (p.0 + q.0) * 0.5, (p.2 + q.2) * 0.5)), lift)
+        let slope = b.up.sub(b.ahead.times((q.2 - p.2) / (q.0 - p.0))).unit()
+        if !above {
+            plate(mut m, b, [v3(-p.1, p.0, p.2), v3(-q.1, q.0, q.2), v3(q.1, q.0, q.2), v3(p.1, p.0, p.2)], slope.times(-1.0), rgb(0x2a2f3a), 0.05, depth)
+        }
+        let top = if (i > 2 && i < 5) || (i > 10 && i < 13) { accent } else { ink }
+        for side in [-1.0f32, 1.0] {
+            let out = b.right.times(side)
+            if m.cam.eye.sub(b.out(v3(side * p.1, p.0, 0.0))).dot(out) > 0.0 {
+                let (low, high) = (0.006f32, THICK - 0.004)
+                rail(mut m, b, p, q, side, (0.0, low), out, rgb(STEEL), 0.4, depth)
+                rail(mut m, b, p, q, side, (low, high), out, rgb(0x343a48), 0.1, depth)
+            }
+            if above {
+                let bevel = slope.add(out.times(0.35)).unit()
+                let (pe, qe, pi, qi) = (p.1 * side, q.1 * side, p.1 * side * 0.72, q.1 * side * 0.72)
+                let edge = THICK - 0.004
+                deck(mut m, b, [v3(pe, p.0, p.2 + edge), v3(qe, q.0, q.2 + edge), v3(qi, q.0, q.2 + THICK), v3(pi, p.0, p.2 + THICK)], [bevel, bevel, slope, slope], top, depth, side > 0.0)
+                deck(mut m, b, [v3(pi, p.0, p.2 + THICK), v3(qi, q.0, q.2 + THICK), v3(0.0, q.0, q.2 + THICK), v3(0.0, p.0, p.2 + THICK)], [slope, slope, slope, slope], top, depth, side > 0.0)
+            }
+        }
+        if above && i > 5 && i < 11 {
+            let stripe = [v3(0.008, p.0, p.2 + THICK), v3(0.008, q.0, q.2 + THICK), v3(-0.008, q.0, q.2 + THICK), v3(-0.008, p.0, p.2 + THICK)]
+            deck(mut m, b, stripe, [slope, slope, slope, slope], accent, depth - 0.001, true)
+        }
+    }
+    if above {
+        block(mut m, b, v3(0.0, 0.215, THICK), v3(0.033, 0.045, 0.034), rgb(DARK))
+        block(mut m, b, v3(0.0, 0.185, THICK), v3(0.026, 0.02, 0.046), accent)
+        block(mut m, b, v3(0.0, -0.215, THICK), v3(0.03, 0.055, 0.045), rgb(DARK))
+        block(mut m, b, v3(0.0, -0.19, THICK), v3(0.022, 0.02, 0.066), accent)
+    }
+}
+
+/// A strip along one side of the ski between two heights over its base.
+fn rail(mut m: freeski.mesh.Mesh, b: Frame, p: (f32, f32, f32), q: (f32, f32, f32), side: f32, rise: (f32, f32), n: freeski.space.V3, ink: ui.Color, gloss: f32, depth: f32) {
+    let (x, y) = (side * p.1, side * q.1)
+    plate(mut m, b, [v3(x, p.0, p.2 + rise.0), v3(y, q.0, q.2 + rise.0), v3(y, q.0, q.2 + rise.1), v3(x, p.0, p.2 + rise.1)], n, ink, gloss, depth)
+}
+
+/// A four-sided face in the axes of `b` with one normal, drawn whichever way it winds.
+fn plate(mut m: freeski.mesh.Mesh, b: Frame, p: [freeski.space.V3; 4], n: freeski.space.V3, ink: ui.Color, gloss: f32, depth: f32) {
+    let (a, c) = (b.out(p[0]), b.out(p[2]))
+    let lit = light(m.cam, a, n, gloss, 1.0).on(ink)
+    m.facet(a, b.out(p[1]), c, lit, lit, lit, depth)
+    m.facet(a, c, b.out(p[3]), lit, lit, lit, depth)
+}
+
+/// A face of the ski's top sheet with a normal at each corner; `flip` turns its winding around.
+fn deck(mut m: freeski.mesh.Mesh, b: Frame, p: [freeski.space.V3; 4], n: [freeski.space.V3; 4], ink: ui.Color, depth: f32, flip: bool) {
+    let q = [b.out(p[0]), b.out(p[1]), b.out(p[2]), b.out(p[3])]
+    let l = [light(m.cam, q[0], n[0], 0.25, 1.0), light(m.cam, q[1], n[1], 0.25, 1.0), light(m.cam, q[2], n[2], 0.25, 1.0), light(m.cam, q[3], n[3], 0.25, 1.0)]
+    if flip { quad(mut m, q, l, ink, depth) } else { quad(mut m, [q[3], q[2], q[1], q[0]], [l[3], l[2], l[1], l[0]], ink, depth) }
+}
+
+/// A box standing on `at`, `half` wide and long and `half.z` tall, without a bottom.
+fn block(mut m: freeski.mesh.Mesh, b: Frame, at: freeski.space.V3, half: freeski.space.V3, ink: ui.Color) {
+    let depth = m.depth(b.out(at), LIFT - 0.03)
+    let (x, y, z) = (half.x, half.y, half.z)
+    let faces = [
+        ([v3(-x, -y, z), v3(x, -y, z), v3(x, y, z), v3(-x, y, z)], b.up), ([v3(-x, -y, 0.0), v3(x, -y, 0.0), v3(x, -y, z), v3(-x, -y, z)], b.ahead.times(-1.0)),
+        ([v3(-x, y, 0.0), v3(x, y, 0.0), v3(x, y, z), v3(-x, y, z)], b.ahead), ([v3(-x, -y, 0.0), v3(-x, y, 0.0), v3(-x, y, z), v3(-x, -y, z)], b.right.times(-1.0)),
+        ([v3(x, -y, 0.0), v3(x, y, 0.0), v3(x, y, z), v3(x, -y, z)], b.right),
+    ]
+    for (p, n) in faces {
+        if m.cam.eye.sub(b.out(at.add(p[0]))).dot(n) <= 0.0 { continue }
+        plate(mut m, b, [at.add(p[0]), at.add(p[1]), at.add(p[2]), at.add(p[3])], n, ink, 0.1, depth)
+    }
+}
+
+/// The lower shell of a boot from heel to toe: distance ahead, half width, half height and middle height.
+const LAST: [(f32, f32, f32, f32); 11] = [
+    (-0.146, 0.002, 0.002, 0.05), (-0.145, 0.03, 0.036, 0.05), (-0.125, 0.042, 0.052, 0.054), (-0.08, 0.047, 0.066, 0.066), (-0.03, 0.05, 0.07, 0.07), (0.02, 0.052, 0.06, 0.06),
+    (0.07, 0.054, 0.048, 0.048), (0.115, 0.052, 0.04, 0.04), (0.15, 0.044, 0.034, 0.034), (0.168, 0.03, 0.026, 0.028), (0.17, 0.002, 0.002, 0.028),
+]
+const CUFF: [Key; 5] = [
+    Key { at: 0.0, wide: 0.05, deep: 0.066 }, Key { at: 0.7, wide: 0.054, deep: 0.07 }, Key { at: 1.3, wide: 0.057, deep: 0.074 },
+    Key { at: 2.2, wide: 0.061, deep: 0.08, dim: 0.8 }, Key { at: 3.0, wide: 0.063, deep: 0.082, dim: 0.5 },
+]
+
+fn paint_boot(mut m: freeski.mesh.Mesh, f: Frame, b: Frame, ankle: freeski.space.V3, knee: freeski.space.V3, side: f32, ink: u32) {
+    let (dark, metal) = (rgb(DARK), rgb(0xd5dbe5))
+    let rings: Vec<Ring> = Vec.with_capacity(LAST.len())
+    for (y, wide, tall, mid) in LAST { rings.push(Ring { at: b.out(v3(0.0, y, THICK + STAND + mid)), u: b.right.times(-1.0), v: b.up, wide, deep: tall, ink }) }
+    let shell = loft(mut m, rings, Skin { square: 0.75, gloss: 0.16 })
+    for edge in [(8.2f32, 8.9f32), (12.1, 12.8)] { shell.patch(mut m, (1.0, 9.0), edge, rgb(0x15181f)) }
+    for row in [5.2f32, 6.8] {
+        shell.patch(mut m, (row, row + 0.3), (1.2, 5.8), tinted(dark, 0.75))
+        let at = if side > 0.0 { 4.4f32 } else { 1.4 }
+        shell.patch(mut m, (row - 0.05, row + 0.35), (at, at + 1.2), metal)
+    }
+    let low = ankle.add(v3(0.0, 0.0, -0.035))
+    let shin = knee.sub(low).unit()
+    let joints = [low, low.add(shin.times(0.07)), low.add(shin.times(0.15)), low.add(shin.times(0.22))]
+    let upper = strand(f, joints, CUFF, side_of(f, b), 6, ink)
+    for j in 4..upper.len() { upper[j].sink = 0.05 }
+    let cuff = loft(mut m, upper, Skin { square: 0.85, gloss: 0.16, lift: 0.01 })
+    cuff.patch(mut m, (0.8, 1.1), (0.0, 14.0), shadow(0.5))
+    cuff.patch(mut m, (1.5, 4.0), (10.1, 10.9), tinted(dark, 0.8))
+    cuff.patch(mut m, (2.1, 2.4), (1.0, 6.0), tinted(dark, 0.75))
+    let at = if side > 0.0 { 1.0f32 } else { 4.8 }
+    cuff.patch(mut m, (2.05, 2.5), (at, at + 1.2), metal)
+}
+
+/// `ink` with the opacity `a`.
+fn tinted(ink: ui.Color, a: f32) -> ui.Color { ui.Color { r: ink.r * a, g: ink.g * a, b: ink.b * a, a: ink.a * a } }
+
+/// The right side of `b` in the axes of `f`.
+fn side_of(f: Frame, b: Frame) -> freeski.space.V3 { v3(b.right.dot(f.right), b.right.dot(f.ahead), b.right.dot(f.up)) }
+
+const TROUSER: [Key; 9] = [
+    Key { at: 0.25, wide: 0.09, deep: 0.115, dim: 0.6 }, Key { at: 0.75, wide: 0.1, deep: 0.13, dim: 0.72 }, Key { at: 1.05, wide: 0.104, deep: 0.128, fold: 0.006, dim: 0.85 },
+    Key { at: 1.4, wide: 0.106, deep: 0.116, fold: 0.009 }, Key { at: 1.75, wide: 0.1, deep: 0.108, fold: 0.011 }, Key { at: 2.0, wide: 0.1, deep: 0.108, fold: 0.013 },
+    Key { at: 2.4, wide: 0.1, deep: 0.108, fold: 0.013 }, Key { at: 2.8, wide: 0.104, deep: 0.118, fold: 0.017 }, Key { at: 3.0, wide: 0.1, deep: 0.118, fold: 0.008 },
+]
+
+/// Hip joint, knee and ankle of one leg.
+fn leg_joints(p: Pose, i: u64) -> (freeski.space.V3, freeski.space.V3, freeski.space.V3) {
+    let side = sided(i)
+    let ankle = p.feet[i].add(v3(0.0, -0.03, 0.15))
+    let hip = p.hip.add(v3(side * 0.088, 0.0, 0.0))
+    let (knee, _) = reach(hip, ankle, THIGH, SHIN, v3(side * 0.12, 1.0, 0.1))
+    (hip, knee, ankle)
+}
+
+/// The mean way of the thighs, and how far the hips are bent: 0 standing straight, 1 in a tuck.
+fn sitting(p: Pose) -> (freeski.space.V3, f32) {
+    let ((left, left_knee, _), (right, right_knee, _)) = (leg_joints(p, 0), leg_joints(p, 1))
+    let thighs = left_knee.sub(left).add(right_knee.sub(right)).unit()
+    (thighs, std.f32.clamp((1.0 + thighs.dot(p.chest.sub(p.hip).unit())) / 1.3, 0.0, 1.0))
+}
+
+fn paint_leg(mut m: freeski.mesh.Mesh, f: Frame, p: Pose, i: u64, o: freeski.look.Outfit) {
+    let side = sided(i)
+    let foot = p.feet[i]
+    let b = board(f, foot, p.yaw[i], p.pitch)
+    let (hip, knee, ankle) = leg_joints(p, i)
+    paint_ski(mut m, b, freeski.look.SKIS[o.skis % freeski.look.SKIS.len()])
+    paint_boot(mut m, f, b, ankle, knee, side, o.boots)
+    let joints = [p.hip.add(v3(side * 0.07, 0.0, 0.0)).add(p.chest.sub(p.hip).unit().times(0.1)), hip, knee, ankle.toward(knee, 0.18)]
+    let rings = strand(f, joints, TROUSER, sideways(), 22, o.pants)
+    let (_, bent) = sitting(p)
+    let sink = mix(0.15, 0.11, bent)
+    for j in 0..rings.len() { rings[j].sink = sink * (1.0 - std.f32.smoothstep(9.0, 13.5, j.to_f32())) }
+    hem(mut rings)
+    let leg = loft(mut m, rings, Skin { sides: 12, phase: 1.0 + side * 0.7 })
+    let seam = if i == 0 { 6.0f32 } else { 0.0 }
+    leg.patch(mut m, (9.0, 22.0), (seam, seam + 0.12), shadow(0.35))
+}
+
+/// The body's right in its own axes.
+fn sideways() -> freeski.space.V3 { v3(1.0, 0.0, 0.0) }
+
+/// A see-through shadow laid on cloth.
+fn shadow(a: f32) -> ui.Color { ui.Color.from_rgb(0x0a0f1c, a) }
+
+const SLEEVE: [Key; 8] = [
+    Key { at: 0.45, wide: 0.08, deep: 0.088 }, Key { at: 0.9, wide: 0.086, deep: 0.092, fold: 0.003 }, Key { at: 1.3, wide: 0.08, deep: 0.086, fold: 0.007 }, Key { at: 1.75, wide: 0.073, deep: 0.078, fold: 0.009 },
+    Key { at: 2.0, wide: 0.074, deep: 0.078, fold: 0.010 }, Key { at: 2.5, wide: 0.069, deep: 0.072, fold: 0.009 }, Key { at: 2.85, wide: 0.063, deep: 0.066, fold: 0.007 }, Key { at: 3.0, wide: 0.055, deep: 0.057 },
+]
+
+fn paint_arm(mut m: freeski.mesh.Mesh, f: Frame, p: Pose, i: u64, free: bool, o: freeski.look.Outfit) {
+    let side = sided(i)
+    let spine = p.chest.sub(p.hip).unit()
+    let shoulder = p.chest.add(yawed(v3(side * 0.185, 0.0, 0.0), p.twist)).sub(spine.times(0.025))
+    let (elbow, wrist) = reach(shoulder, p.hands[i], UPPER_ARM, FOREARM, yawed(v3(side * 0.8, -0.5, -0.5), p.twist))
+    let (jacket, accent) = (o.jacket, o.accent)
+    let joints = [p.chest.add(yawed(v3(side * 0.05, 0.0, 0.0), p.twist)), shoulder, elbow, wrist]
+    let rings = strand(f, joints, SLEEVE, spine, 16, jacket)
+    let from: u64 = match o.pattern { .Sleeves => 0, .TwoTone => 10, _ => 99 }
+    for j in 0..rings.len() {
+        if j >= from { rings[j].ink = accent }
+        rings[j].sink = -0.08 * (1.0 - std.f32.smoothstep(2.0, 6.0, j.to_f32()))
+    }
+    hem(mut rings)
+    let _ = loft(mut m, rings, Skin { sides: 12, phase: 2.0 + side, lift: 0.01 })
+    let along = wrist.sub(elbow).unit()
+    let grip = wrist.add(along.times(0.065))
+    let way = p.poles[i].unit()
+    paint_glove(mut m, f, wrist, along, way, side, o.gloves)
+    if free { paint_pole(mut m, f, grip, way) }
+}
+
+/// A glove from cuff to fingertips: distance past the wrist, half width along the grip and half thickness.
+const GLOVE: [(f32, f32, f32); 10] = [
+    (-0.045, 0.06, 0.058), (-0.02, 0.056, 0.053), (0.008, 0.041, 0.039), (0.03, 0.045, 0.038), (0.055, 0.051, 0.042), (0.08, 0.052, 0.044), (0.1, 0.048, 0.041), (0.115, 0.038, 0.032), (0.123, 0.02, 0.018), (0.125, 0.001, 0.001),
+]
+
+/// A mitten-like glove closed around a grip that points along `way`.
+fn paint_glove(mut m: freeski.mesh.Mesh, f: Frame, wrist: freeski.space.V3, ahead: freeski.space.V3, way: freeski.space.V3, side: f32, ink: u32) {
+    let u = way.sub(ahead.times(way.dot(ahead))).unit()
+    let v = ahead.cross(u)
+    let rings: Vec<Ring> = Vec.with_capacity(GLOVE.len())
+    for (y, wide, deep) in GLOVE { rings.push(Ring { at: f.out(wrist.add(ahead.times(y))), u: f.way(u), v: f.way(v), wide, deep, ink }) }
+    let hand = loft(mut m, rings, Skin { sides: 12, square: 0.85, gloss: 0.02, lift: 0.03 })
+    hand.patch(mut m, (1.6, 2.4), (0.0, 12.0), shadow(0.45))
+    for k in [1.7f32, 2.8, 3.9, 7.7, 8.8, 9.9] { hand.patch(mut m, (5.0, 8.0), (k, k + 0.22), shadow(0.4)) }
+    let inner = if v.x * side > 0.0 { -1.0f32 } else { 1.0 }
+    let axes = Frame { at: f.out(wrist.add(ahead.times(0.06)).add(v.times(inner * 0.036)).sub(u.times(0.026))), right: f.way(u), ahead: f.way(v), up: f.way(ahead) }
+    egg(mut m, axes, v3(0.0, 0.0, 0.0), v3(0.02, 0.02, 0.042), ink, Skin { sides: 8, gloss: 0.02, lift: 0.035 })
+}
+
+/// A pole from its top to its point: distance past the hand, radius and colour.
+const POLE: [(f32, f32, u32); 13] = [
+    (-0.105, 0.002, 0x20242e), (-0.1, 0.02, 0x20242e), (-0.08, 0.018, 0x20242e), (0.06, 0.014, 0x20242e), (0.065, 0.0095, 0x596276), (0.25, 0.009, 0x596276), (0.45, 0.0085, 0xd5dbe5),
+    (0.52, 0.0085, 0x596276), (0.7, 0.008, 0x596276), (0.885, 0.007, 0x20242e), (0.89, 0.034, 0x20242e), (0.905, 0.01, 0xc3cad6), (0.98, 0.002, 0xc3cad6),
+]
+
+fn paint_pole(mut m: freeski.mesh.Mesh, f: Frame, grip: freeski.space.V3, way: freeski.space.V3) {
+    let u = way.cross(v3(0.0, 0.3, 1.0)).unit()
+    let v = way.cross(u)
+    let rings: Vec<Ring> = Vec.with_capacity(POLE.len())
+    for (y, r, ink) in POLE { rings.push(Ring { at: f.out(grip.add(way.times(y))), u: f.way(u), v: f.way(v), wide: r, deep: r, ink }) }
+    let _ = loft(mut m, rings, Skin { sides: 6, gloss: 0.15 })
+}
+
+/// The jacket from hem to collar.
+const JACKET: [Key; 10] = [
+    Key { at: 0.0, wide: 0.2, deep: 0.166, fold: 0.003 }, Key { at: 0.2, wide: 0.206, deep: 0.16, fold: 0.006 }, Key { at: 1.0, wide: 0.196, deep: 0.148, fold: 0.009 }, Key { at: 1.4, wide: 0.192, deep: 0.142, fold: 0.009 },
+    Key { at: 1.8, wide: 0.2, deep: 0.142, fold: 0.004 }, Key { at: 2.05, wide: 0.19, deep: 0.132 }, Key { at: 2.35, wide: 0.145, deep: 0.112 }, Key { at: 2.6, wide: 0.1, deep: 0.098 },
+    Key { at: 2.8, wide: 0.088, deep: 0.092 }, Key { at: 3.0, wide: 0.085, deep: 0.09 },
+]
+/// The seat of the trousers closing the jacket from below: distance under the hem and size against it.
+const SEAT: [(f32, f32); 4] = [(0.075, 0.001), (0.066, 0.45), (0.04, 0.78), (0.0, 0.95)]
+const TORSO_STEPS: u64 = 26
+
+fn paint_torso(mut m: freeski.mesh.Mesh, f: Frame, p: Pose, o: freeski.look.Outfit) {
+    let (jacket, accent) = (o.jacket, o.accent)
+    let spine = p.chest.sub(p.hip).unit()
+    let (thighs, bent) = sitting(p)
+    let down = thighs.sub(spine).unit()
+    let tail = p.hip.add(down.times(mix(0.15, 0.09, bent))).add(thighs.times(0.05 * bent))
+    let neck = p.chest.toward(p.head, 0.62)
+    let cloth = strand(f, [tail, p.hip, p.chest, neck], JACKET, sideways(), TORSO_STEPS, jacket)
+    for j in 0..cloth.len() {
+        let (sin, cos) = std.f32.sin_cos(p.twist * std.f32.smoothstep(6.0, 17.0, j.to_f32()))
+        let (u, v) = (cloth[j].u, cloth[j].v)
+        cloth[j].u = u.times(cos).sub(v.times(sin))
+        cloth[j].v = v.times(cos).add(u.times(sin))
+    }
+    for j in 0..8u64 {
+        let snug = 1.0 - bent * 0.2 * (1.0 - j.to_f32() / 8.0)
+        cloth[j].wide *= mix(1.0, snug, 0.4)
+        cloth[j].deep *= snug
+    }
+    let rings: Vec<Ring> = Vec.with_capacity(cloth.len() + 6)
+    for (drop, size) in SEAT {
+        let ring = cloth[0]
+        ring.at = f.out(tail.add(down.times(drop * mix(0.5, 1.0, bent))))
+        ring.wide *= size
+        ring.deep *= size
+        ring.fold = 0.0
+        ring.dim = 0.75
+        ring.sink = 0.02
+        ring.ink = o.pants
+        rings.push(ring)
+    }
+    for ring in cloth { rings.push(ring) }
+    for j in 0..rings.len() {
+        let marked = match o.pattern { .Stripe => j >= 16 && j < 18, .TwoTone => j >= SEAT.len() && j < 16, _ => false }
+        if marked { rings[j].ink = accent }
+    }
+    hem(mut rings)
+    let coat = loft(mut m, rings, Skin { sides: 16, square: 0.9, phase: 0.6, lift: 0.01 })
+    coat.patch(mut m, (5.0, 30.0), (3.93, 4.07), shadow(0.5))
+    coat.patch(mut m, (21.2, 21.4), (8.8, 15.2), shadow(0.35))
+    for (from, to) in [(1.75f32, 1.92f32), (6.08, 6.25)] { coat.patch(mut m, (8.0, 12.5), (from, to), shadow(0.45)) }
+    paint_hood(mut m, f, p, jacket)
+}
+
+/// The hood lying folded behind the neck.
+const HOOD: [Key; 5] = [
+    Key { at: 0.0, wide: 0.018, deep: 0.02 }, Key { at: 0.8, wide: 0.045, deep: 0.04 }, Key { at: 2.0, wide: 0.065, deep: 0.05 }, Key { at: 3.2, wide: 0.045, deep: 0.04 }, Key { at: 4.0, wide: 0.018, deep: 0.02 },
+]
+
+fn paint_hood(mut m: freeski.mesh.Mesh, f: Frame, p: Pose, ink: u32) {
+    let up = p.head.sub(p.chest).unit()
+    let across = yawed(sideways(), p.twist)
+    let back = across.cross(up)
+    let at = p.chest.add(up.times(0.085))
+    let (left, right) = (at.sub(across.times(0.085)), at.add(across.times(0.085)))
+    let joints = [
+        left.sub(back.times(0.05)).add(up.times(0.01)), left.sub(across.times(0.02)).add(back.times(0.05)), at.add(back.times(0.135)).sub(up.times(0.025)),
+        right.add(across.times(0.02)).add(back.times(0.05)), right.sub(back.times(0.05)).add(up.times(0.01)),
+    ]
+    let _ = loft(mut m, strand(f, joints, HOOD, up, 10, ink), Skin { sides: 10, lift: 0.01 })
+}
+
+/// The face and neck from collar to brow: height over the middle of the head, shift ahead, half width and half depth.
+const FACE: [(f32, f32, f32, f32); 10] = [
+    (-0.2, -0.03, 0.055, 0.058), (-0.14, -0.022, 0.054, 0.056), (-0.125, 0.0, 0.056, 0.075), (-0.118, 0.018, 0.05, 0.078), (-0.105, 0.022, 0.06, 0.084), (-0.08, 0.02, 0.071, 0.09),
+    (-0.05, 0.016, 0.08, 0.095), (-0.01, 0.012, 0.085, 0.098), (0.03, 0.01, 0.086, 0.1), (0.06, 0.008, 0.08, 0.09),
+]
+
+/// Height of the middle of the head over the top of the neck, where it turns.
+const NECK: f32 = 0.13
+
+/// The axes of the head around its middle.
+fn head_axes(f: Frame, p: Pose) -> Frame {
+    let (right, ahead) = (yawed(sideways(), p.look), yawed(v3(0.0, 1.0, 0.0), p.look))
+    let up = turned(turned(v3(0.0, 0.0, 1.0), right, p.nod), ahead, p.tip)
+    let front = turned(ahead, right, p.nod)
+    let at = p.head.add(up.sub(v3(0.0, 0.0, 1.0)).times(NECK))
+    Frame { at: f.out(at), right: f.way(front.cross(up)), ahead: f.way(front), up: f.way(up) }
+}
+
+fn paint_head(mut m: freeski.mesh.Mesh, body: Frame, p: Pose, o: freeski.look.Outfit) {
+    let f = head_axes(body, p)
+    let head = freeski.space.V3 {}
+    let skin = o.skin
+    let rings: Vec<Ring> = Vec.with_capacity(FACE.len())
+    for (z, y, wide, deep) in FACE { rings.push(Ring { at: f.out(head.add(v3(0.0, y, z))), u: f.right, v: f.ahead, wide, deep, dim: if z < -0.115 { 0.65 } else { 1.0 }, ink: skin }) }
+    let face = loft(mut m, rings, Skin { sides: 16, square: 0.92, lift: 0.0 })
+    face.patch(mut m, (5.35, 5.6), (3.3, 4.7), tinted(rgb(0x5a2320), 0.55))
+    egg(mut m, f, head.add(v3(0.0, 0.118, -0.034)), v3(0.014, 0.018, 0.02), skin, Skin { sides: 8, lift: 0.01 })
+    match o.hat {
+        .Helmet => paint_helmet(mut m, f, head, o.headwear)
+        .Beanie => paint_beanie(mut m, f, head, o.headwear, o.accent)
+    }
+    strap(mut m, f, head)
+    visor(mut m, f, head, 1.0, rgb(DARK), 0.05, 0.06)
+    visor(mut m, f, head, 0.84, rgb(o.goggles), 0.7, 0.075)
+}
+
+/// The axes of a hat, tipped back so its rim sits above the goggles and low in the neck.
+fn hat_axes(f: Frame, head: freeski.space.V3, tip: f32) -> Frame {
+    let (s, c) = std.f32.sin_cos(tip)
+    Frame { at: f.out(head.add(v3(0.0, -0.012, 0.012))), right: f.right, ahead: f.way(v3(0.0, c, s)), up: f.way(v3(0.0, -s, c)) }
+}
+
+/// Rings of a hat from its profile: height, half width and half depth.
+fn crown(axes: Frame, profile: [(f32, f32, f32)], ink: u32) -> Vec<Ring> {
+    let rings: Vec<Ring> = Vec.with_capacity(profile.len())
+    for (z, wide, deep) in profile { rings.push(Ring { at: axes.out(v3(0.0, 0.0, z)), u: axes.right, v: axes.ahead, wide, deep, ink }) }
+    move rings
+}
+
+const HELMET: [(f32, f32, f32); 12] = [
+    (0.012, 0.09, 0.11), (0.0, 0.113, 0.134), (0.006, 0.12, 0.141), (0.03, 0.124, 0.146), (0.055, 0.124, 0.146), (0.08, 0.119, 0.141), (0.103, 0.109, 0.13),
+    (0.123, 0.092, 0.111), (0.138, 0.071, 0.086), (0.148, 0.047, 0.058), (0.154, 0.022, 0.028), (0.155, 0.001, 0.001),
+]
+
+fn paint_helmet(mut m: freeski.mesh.Mesh, f: Frame, head: freeski.space.V3, ink: u32) {
+    let axes = hat_axes(f, head, 0.36)
+    for side in [-1.0f32, 1.0] { egg(mut m, f, head.add(v3(side * 0.09, 0.0, -0.035)), v3(0.026, 0.066, 0.07), DARK, Skin { sides: 12, lift: 0.01 }) }
+    let dome = loft(mut m, crown(axes, HELMET, ink), Skin { sides: 20, gloss: 0.35, lift: 0.03 })
+    dome.patch(mut m, (1.0, 1.7), (0.0, 20.0), shadow(0.5))
+    for k in [2.6f32, 7.0, 12.6, 14.8, 17.0] { dome.patch(mut m, (6.1, 7.8), (k, k + 0.42), shadow(0.8)) }
+}
+
+const BEANIE: [(f32, f32, f32); 11] = [
+    (0.02, 0.112, 0.132), (0.045, 0.114, 0.134), (0.07, 0.112, 0.132), (0.095, 0.105, 0.124), (0.12, 0.094, 0.111), (0.142, 0.078, 0.092), (0.16, 0.058, 0.069), (0.172, 0.038, 0.045), (0.179, 0.018, 0.021), (0.181, 0.008, 0.008), (0.182, 0.001, 0.001),
+]
+const TURN_UP: [(f32, f32, f32); 6] = [(0.005, 0.1, 0.12), (-0.006, 0.113, 0.133), (0.004, 0.121, 0.142), (0.035, 0.123, 0.144), (0.052, 0.119, 0.14), (0.054, 0.108, 0.128)]
+
+fn paint_beanie(mut m: freeski.mesh.Mesh, f: Frame, head: freeski.space.V3, ink: u32, accent: u32) {
+    let axes = hat_axes(f, head, 0.4)
+    let knit = loft(mut m, crown(axes, BEANIE, ink), Skin { sides: 20, lift: 0.025 })
+    let cuff = loft(mut m, crown(axes, TURN_UP, accent), Skin { sides: 20, lift: 0.04 })
+    for k in 0..20u64 {
+        let at = k.to_f32() + 0.35
+        knit.patch(mut m, (2.0, 5.0), (at, at + 0.3), shadow(0.16))
+        cuff.patch(mut m, (1.0, 4.0), (at, at + 0.3), shadow(0.2))
+    }
+    egg(mut m, axes, v3(0.0, 0.0, 0.205), v3(0.042, 0.042, 0.04), accent, Skin { sides: 12, lift: 0.04 })
+}
+
+const STRAP_STEPS: u64 = 18
+
+/// The goggle strap from one end of the frame, around the back of the hat, to the other.
+fn strap(mut m: freeski.mesh.Mesh, f: Frame, head: freeski.space.V3) {
+    let spot = freeski.space.V3 {}
+    let (low, high, lit) = (spot, spot, Light { k: 0.0, add: 0.0 })
+    for s in 0..=STRAP_STEPS {
+        let (sin, cos) = std.f32.sin_cos(mix(1.1, std.f32.TAU - 1.1, s.to_f32() / STRAP_STEPS.to_f32()))
+        let out = std.f32.smoothstep(-0.45, 0.1, -cos)
+        let at = head.add(v3(sin * mix(0.112, 0.131, out), mix(0.018, -0.012, out) + cos * mix(0.112, 0.155, out), 0.012))
+        let (a, b) = (f.out(at.add(v3(0.0, 0.0, -0.015))), f.out(at.add(v3(0.0, 0.0, 0.015))))
+        let l = light(m.cam, a, f.way(v3(sin, cos, 0.0)), 0.03, 1.0)
+        if s > 0 {
+            let clip = s == STRAP_STEPS / 2 || s == STRAP_STEPS / 2 + 1
+            let depth = m.depth(low.toward(b, 0.5), LIFT + 0.055)
+            quad(mut m, [a, low, high, b], [l, lit, lit, l], rgb(if clip { 0x4a5163 } else { DARK }), depth)
+        }
+        low = a
+        high = b
+        lit = l
+    }
+}
+
+const VISOR_ROWS: u64 = 5
+const VISOR_SIDES: u64 = 10
+
+/// The goggles, or only their lens when `grow` is less than one: a curved shield in front of the eyes.
+fn visor(mut m: freeski.mesh.Mesh, f: Frame, head: freeski.space.V3, grow: f32, ink: ui.Color, gloss: f32, lift: f32) {
+    let at: Vec<freeski.space.V3> = Vec.with_capacity(66)
+    let lit: Vec<Light> = Vec.with_capacity(66)
+    for j in 0..=VISOR_ROWS {
+        let rise = j.to_f32() / VISOR_ROWS.to_f32() * 2.0 - 1.0
+        for s in 0..=VISOR_SIDES {
+            let x = s.to_f32() / VISOR_SIDES.to_f32() * 2.0 - 1.0
+            let (sin, cos) = std.f32.sin_cos(x * 1.3 * mix(1.0, grow, 0.6))
+            let tall = 0.047 * grow * std.f32.max(1.0 - std.f32.pow(std.f32.abs(x), 3.5), 0.0).sqrt()
+            let nose = if rise < 0.0 { 0.014 * std.f32.max(1.0 - std.f32.abs(x) * 5.0, 0.0) * -rise } else { 0.0 }
+            let puff = 0.012 * (1.0 - rise * rise)
+            let p = f.out(head.add(v3(sin * (0.108 + puff), 0.018 + cos * (0.108 + puff), 0.012 + rise * tall + nose)))
+            at.push(p)
+            lit.push(light(m.cam, p, f.way(v3(sin, cos, rise * 0.55)).unit(), gloss, 1.0))
+        }
+    }
+    let depth = m.depth(f.out(head.add(v3(0.0, 0.11, 0.012))), LIFT + lift)
+    let row = VISOR_SIDES + 1
+    for j in 0..VISOR_ROWS {
+        for s in 0..VISOR_SIDES {
+            let a = j * row + s
+            quad(mut m, [at[a + 1], at[a], at[a + row], at[a + row + 1]], [lit[a + 1], lit[a], lit[a + row], lit[a + row + 1]], ink, depth)
+        }
+    }
+}
+
+pub fn paint(mut m: freeski.mesh.Mesh, r: freeski.ride.Ride, ground: freeski.space.V3, o: freeski.look.Outfit) {
+    let s = phase(r, ground)
+    let p = pose(r, ground, s)
+    let f = frame(r, ground, s, p)
+    let left_holds = r.grab is .Japan || (r.grab is .None && r.best_grab is .Japan)
+    for i in 0..2u64 {
+        paint_leg(mut m, f, p, i, o)
+        paint_arm(mut m, f, p, i, s.grab < 0.4 || (i == 0) != left_holds, o)
+    }
+    paint_torso(mut m, f, p, o)
+    paint_head(mut m, f, p, o)
+}

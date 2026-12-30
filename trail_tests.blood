@@ -1,0 +1,10 @@
+namespace freeski.trail
+
+test "tracks and spray stay bounded and follow the skier" {
+    let g = freeski.Game.new()
+    g.start(0)
+    g.controls.right = true
+    for _ in 0..1200u64 { g.advance(0.0166667) }
+    assert held(g.trail) <= 200
+    assert held(g.trail) > 0
+}

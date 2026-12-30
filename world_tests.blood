@@ -1,0 +1,68 @@
+namespace freeski
+
+test "the land continues across the edge of the detailed tile" {
+    let g = Game.new()
+    for i in 1..35u64 {
+        let y = i.to_f32() * 100.0
+        for x in [20.0f32, 200.0, 3400.0, 3580.0] {
+            let step = g.scenery.height(g.mountain, x + 1.0, y) - g.scenery.height(g.mountain, x - 1.0, y)
+            assert std.f32.abs(step) < 8.0
+        }
+    }
+}
+
+test "no tree stands on a lift line and every tree is in its bucket" {
+    let g = Game.new()
+    assert g.scenery.trees.len() > 5000
+    assert g.scenery.starts[g.scenery.starts.len() - 1] == g.scenery.trees.len()
+    for tree in g.scenery.trees { assert !freeski.scenery.clearing(tree.foot.x, tree.foot.y) }
+}
+
+test "the Red Cross hut stands at about 900 metres" {
+    let g = Game.new()
+    assert std.f32.abs(g.scenery.hut.z - 900.0) < 25.0
+}
+
+test "frames stay within the triangle budget all over the resort" {
+    let g = Game.new()
+    let most: u64 = 0
+    for run in freeski.data.RUNS {
+        let (x, y) = freeski.data.RUN_POINTS[run.first + run.count / 2]
+        g.eye = g.mountain.at(x, y).add(freeski.space.v3(0.0, 0.0, 3.0))
+        for k in 0..8u64 {
+            let ahead = freeski.space.compass(k.to_f32() * std.f32.TAU / 8.0).times(30.0)
+            g.target = g.mountain.at(x + ahead.x, y + ahead.y)
+            most = std.num.max(most, frame(g, 1200.0, 750.0).len())
+        }
+    }
+    let _ = dbg(most)
+    assert most < 40000
+}
+
+fn covers(t: ui.engine.TriInst, x: f32, y: f32) -> bool {
+    let (a, b, c) = (t.a.to_array(), t.b.to_array(), t.c.to_array())
+    let p = (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])
+    let q = (c[0] - b[0]) * (y - b[1]) - (c[1] - b[1]) * (x - b[0])
+    let r = (a[0] - c[0]) * (y - c[1]) - (a[1] - c[1]) * (x - c[0])
+    (p >= 0.0 && q >= 0.0 && r >= 0.0) || (p <= 0.0 && q <= 0.0 && r <= 0.0)
+}
+
+test "looking down from a cliff edge the ground fills the sides of the view" {
+    let g = Game.new()
+    for x in [2350.0f32, 2590.0, 2770.0] {
+        g.eye = g.mountain.at(x, 2080.0).add(freeski.space.v3(0.0, 0.0, 5.0))
+        g.target = g.mountain.at(x, 2030.0)
+        let cam = freeski.mesh.Camera.look(g.eye, g.target, 1200.0, 750.0)
+        let m = freeski.mesh.Mesh.new(cam)
+        freeski.scene.paint_snow(mut m, g.mountain, g.scenery)
+        let tris = m.sorted()
+        for px in [4.0f32, 1196.0] {
+            for k in 0..10u64 {
+                let py = 400.0 + k.to_f32() * 37.0
+                let hit = false
+                for t in tris { if covers(t, px, py) { hit = true; break } }
+                assert hit
+            }
+        }
+    }
+}

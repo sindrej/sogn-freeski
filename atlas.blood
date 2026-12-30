@@ -1,0 +1,292 @@
+/// The full-screen map, north up, where a click starts a ride.
+namespace freeski
+
+const MIN_PITCH: f32 = 5.0
+const MOST_SAMPLES: f32 = 40000.0
+/// Metres each way that the light on the full map is measured over.
+const SHADE_REACH: f32 = 20.0
+
+/// Maps the whole resort onto the window.
+@derive(Copy)
+struct Sheet { x: f32, y: f32, scale: f32, w: f32, h: f32 }
+
+fn Sheet.of(w: f32, h: f32) -> Sheet {
+    let (x0, y0, x1, y1) = (std.f32.MAX, std.f32.MAX, 0.0f32, 0.0f32)
+    for p in freeski.data.RUN_POINTS {
+        x0 = std.f32.min(x0, p.0)
+        y0 = std.f32.min(y0, p.1)
+        x1 = std.f32.max(x1, p.0)
+        y1 = std.f32.max(y1, p.1)
+    }
+    let room = std.f32.max(h - 190.0, 100.0)
+    let scale = std.f32.min(room / (y1 - y0), std.f32.max(w - 160.0, 100.0) / (x1 - x0))
+    Sheet { x: (x0 + x1) * 0.5, y: (y0 + y1) * 0.5, scale, w, h }
+}
+
+fn Sheet.to(s: Sheet, x: f32, y: f32) -> (f32, f32) { (s.w * 0.5 + (x - s.x) * s.scale, s.h * 0.5 - (y - s.y) * s.scale) }
+
+fn Sheet.from(s: Sheet, px: f32, py: f32) -> (f32, f32) { (s.x + (px - s.w * 0.5) / s.scale, s.y - (py - s.h * 0.5) / s.scale) }
+
+/// Pointer input while the map is open.
+fn point(e: ui.InputEvent) -> ui.Reply<Msg> {
+    let (x, y) = Sheet.of(e.rect.w, e.rect.h).from(e.x, e.y)
+    match e.kind {
+        .Move => .Send(.Hover { x, y })
+        .Down { button, .. } if button is .Left => .Send(.DropAt { x, y })
+        _ => .Pass
+    }
+}
+
+/// Points between the samples of the ground, wider in large windows to bound the work.
+fn Sheet.pitch(s: Sheet) -> f32 { std.f32.max(MIN_PITCH, (s.w * s.h / MOST_SAMPLES).sqrt()) }
+
+/// The steepest of four places in the cell around a sample, so that narrow cliffs are not missed.
+fn steepest(t: freeski.terrain.Terrain, x: f32, y: f32, cell: f32) -> f32 {
+    let e = cell * 0.25
+    let near = std.f32.max(t.steepness(x - e, y - e), t.steepness(x + e, y - e))
+    std.f32.max(near, std.f32.max(t.steepness(x - e, y + e), t.steepness(x + e, y + e)))
+}
+
+fn ground_tris(g: Game, s: Sheet) -> Vec<ui.engine.TriInst> {
+    let pitch = s.pitch()
+    let wide = (s.w / pitch).to_u64() + 2
+    let deep = (s.h / pitch).to_u64() + 2
+    let inks: Vec<ui.Color> = Vec.with_capacity(wide * deep)
+    for j in 0..deep {
+        for i in 0..wide {
+            let (x, y) = s.from(i.to_f32() * pitch, j.to_f32() * pitch)
+            let ink = freeski.map.ground(g.mountain, g.scenery, x, y, SHADE_REACH)
+            inks.push(if freeski.terrain.inside(x, y) { freeski.map.steep(ink, steepest(g.mountain, x, y, pitch / s.scale)) } else { freeski.mesh.tint(ink, rgb(0x33475a), 0.55) })
+        }
+    }
+    let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+    let out: Vec<ui.engine.TriInst> = Vec.with_capacity(wide * deep * 2)
+    for j in 0..deep - 1 {
+        for i in 0..wide - 1 {
+            let at = j * wide + i
+            let (x0, y0) = (i.to_f32() * pitch, j.to_f32() * pitch)
+            let (x1, y1) = (x0 + pitch, y0 + pitch)
+            out.push(ui.engine.tri_inst(x0, y0, x1, y0, x1, y1, inks[at], inks[at + 1], inks[at + wide + 1], 1.0, ui.engine.NO_CLIP, sharp))
+            out.push(ui.engine.tri_inst(x0, y0, x1, y1, x0, y1, inks[at], inks[at + wide + 1], inks[at + wide], 1.0, ui.engine.NO_CLIP, sharp))
+        }
+    }
+    move out
+}
+
+/// The height curves of the resort, in points on the window.
+fn atlas_curves(g: Game, s: Sheet) -> Vec<freeski.contour.Piece> {
+    let pitch = s.pitch()
+    let wide = (s.w / pitch).to_u64() + 2
+    let deep = (s.h / pitch).to_u64() + 2
+    let heights: Vec<f32> = Vec.with_capacity(wide * deep)
+    for j in 0..deep {
+        for i in 0..wide {
+            let (x, y) = s.from(i.to_f32() * pitch, j.to_f32() * pitch)
+            heights.push(g.mountain.ground(x, y))
+        }
+    }
+    let out: Vec<freeski.contour.Piece> = Vec.new()
+    for p in freeski.contour.trace(freeski.contour.Grid { wide, deep, heights: move heights }) {
+        let (x, y) = s.from(p.ax * pitch, p.ay * pitch)
+        if !freeski.terrain.inside(x, y) { continue }
+        out.push(freeski.contour.Piece { ax: p.ax * pitch, ay: p.ay * pitch, bx: p.bx * pitch, by: p.by * pitch, ..p })
+    }
+    move out
+}
+
+/// Places for heights on the bold curves, apart from each other and from pistes, lifts and names.
+fn height_spots(s: Sheet, curves: [freeski.contour.Piece]) -> Vec<(f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32)> = Vec.new()
+    for p in curves {
+        if !p.bold || p.ax < 30.0 || p.ax > s.w - 30.0 || p.ay < 100.0 || p.ay > s.h - 90.0 { continue }
+        let free = for o in out {
+            let away = std.f32.hypot(o.0 - p.ax, o.1 - p.ay)
+            if away < 60.0 || (o.2 == p.z && away < 210.0) { break false }
+        } else { true }
+        if free && !is_busy(s, p.ax, p.ay) { out.push((p.ax, p.ay, p.z)) }
+    }
+    move out
+}
+
+/// Whether a piste, lift or name lies near a point on the window.
+fn is_busy(s: Sheet, x: f32, y: f32) -> bool {
+    for i in 0..freeski.data.RUNS.len() {
+        let run = freeski.data.RUNS[i]
+        if is_near(s, x, y, run.name, freeski.data.RUN_POINTS[run.first..run.first + run.count]) { return true }
+    }
+    for lift in freeski.data.LIFTS {
+        if is_near(s, x, y, lift.name, freeski.data.LIFT_POINTS[lift.first..lift.first + lift.count]) { return true }
+    }
+    false
+}
+
+fn is_near(s: Sheet, x: f32, y: f32, name: str, points: [(f32, f32)]) -> bool {
+    for i in 1..points.len() {
+        let a = s.to(points[i - 1].0, points[i - 1].1)
+        let b = s.to(points[i].0, points[i].1)
+        if freeski.terrain.segment_distance(x, y, a.0, a.1, b.0, b.1) < 24.0 { return true }
+    }
+    if tag_place(s, name, points) is .Some((left, top)) { return x > left - 20.0 && x < left + 150.0 && y > top - 14.0 && y < top + 38.0 }
+    false
+}
+
+/// The shaded ground with height curves, which only changes with the size of the window.
+fn atlas_ground(g: Game, mut v: ui.View<Msg>, s: Sheet) {
+    let curves = atlas_curves(g, s)
+    v.stack("shade", ui.Box { h: .Fill }) { mut v =>
+        let tris = ground_tris(g, s)
+        for p in curves { freeski.contour.line(mut tris, (p.ax, p.ay), (p.bx, p.by), if p.bold { 1.7 } else { 0.8 }, freeski.contour.ink(p.bold)) }
+        v.tris(tris)
+    }
+    let spots = height_spots(s, curves)
+    for i in 0..spots.len() {
+        let (x, y, z) = spots[i]
+        tag(mut v, "height$i", "${z.to_u64()}", 10.0, x - 16.0, y - 8.0, rgb(0x4a2c17), ui.Color.from_rgb(0xf4efe6, 0.85))
+    }
+}
+
+/// What the curves and the colours of steep ground mean.
+fn legend(mut v: ui.View<Msg>, box: ui.StyleId, body: ui.StyleId) {
+    v.row("legend", ui.Box { w: .Hug, gap: 10.0, style: box, align: .Center }) { mut v =>
+        v.text("curves", "Høgdekurver: ${freeski.contour.STEP.to_u64()} m", body)
+        for i in 0..freeski.map.STEEP.len() {
+            let ink = v.style(ui.Style { bg: .Some(rgb(freeski.map.STEEP[i])), radius: 4.0 })
+            v.row("steep$i", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: ink }) { _ => }
+            v.text("degrees$i", if i == 0 { "30–40°" } else if i == 1 { "40–50°" } else { "over 50°" }, body)
+        }
+    }
+}
+
+fn atlas_line(mut c: ui.canvas.Ctx, s: Sheet, points: [(f32, f32)], width: f32, ink: ui.Color) {
+    let style = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    for i in 1..points.len() {
+        let a = s.to(points[i - 1].0, points[i - 1].1)
+        let b = s.to(points[i].0, points[i].1)
+        c.line(ui.canvas.Pt.new(a.0, a.1), ui.canvas.Pt.new(b.0, b.1), style)
+    }
+}
+
+/// Puts one line of text at a place in the window.
+fn tag(mut v: ui.View<Msg>, key: str, text: str, pts: f32, x: f32, y: f32, ink: ui.Color, back: ui.Color) {
+    let place = v.style(ui.Style { pad: ui.Insets { left: std.f32.max(x, 0.0), top: std.f32.max(y, 0.0) } })
+    let box = v.style(ui.Style { bg: .Some(back), radius: 6.0, pad: ui.Insets.xy(pts * 0.55, pts * 0.23) })
+    let label = font(mut v, pts, ink)
+    v.col(key, ui.Box { h: .Fill, style: place }) { mut v =>
+        v.row("box", ui.Box { w: .Hug, style: box }) { mut v => v.text("text", text, label) }
+    }
+}
+
+/// How far along its line each name sits, and its offset from there, chosen so that names stay apart.
+struct Tag { name: str, along: f32, dx: f32, dy: f32 }
+
+const TAGS: [Tag; 14] = [
+    Tag { name: "Sognefjordløypa", along: 0.55, dx: -134.0, dy: -11.0 },
+    Tag { name: "Panoramaløypa", along: 0.4, dx: 12.0, dy: -14.0 },
+    Tag { name: "Juniorløypa", along: 1.0, dx: 12.0, dy: -11.0 },
+    Tag { name: "Modvoløypa", along: 0.3, dx: -92.0, dy: -28.0 },
+    Tag { name: "Seljeflatløypa", along: 0.6, dx: -70.0, dy: 10.0 },
+    Tag { name: "Tvangenløypa", along: 0.5, dx: 30.0, dy: 8.0 },
+    Tag { name: "Sætrebakkløypa", along: 0.4, dx: 12.0, dy: -22.0 },
+    Tag { name: "SGN-løypa", along: 0.35, dx: 12.0, dy: -14.0 },
+    Tag { name: "HRN-løypa", along: 0.3, dx: 14.0, dy: -11.0 },
+    Tag { name: "Offpist-løypa", along: 0.4, dx: 26.0, dy: -28.0 },
+    Tag { name: "Storetrekket", along: 1.0, dx: -112.0, dy: -11.0 },
+    Tag { name: "Sognaheisen", along: 1.0, dx: -46.0, dy: -34.0 },
+    Tag { name: "Banktrekket", along: 1.0, dx: 4.0, dy: -32.0 },
+    Tag { name: "Juniortrekket", along: 1.0, dx: 54.0, dy: -14.0 },
+]
+
+/// The top left corner of the name of a piste or lift.
+fn tag_place(s: Sheet, name: str, points: [(f32, f32)]) -> Option<(f32, f32)> {
+    for t in TAGS {
+        if t.name != name { continue }
+        let k = (points.len() - 1).to_f32() * t.along
+        let i = std.num.min<u64>(k.to_u64(), points.len() - 2)
+        let (a, b, f) = (points[i], points[i + 1], k - i.to_f32())
+        let (x, y) = s.to(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)
+        return .Some((x + t.dx, y + t.dy))
+    }
+    .None
+}
+
+fn atlas_name(mut v: ui.View<Msg>, s: Sheet, key: str, name: str, points: [(f32, f32)], back: ui.Color) {
+    if tag_place(s, name, points) is .Some((x, y)) { tag(mut v, key, name, 13.0, x, y, rgb(0xffffff), back) }
+}
+
+fn atlas_names(mut v: ui.View<Msg>, s: Sheet) {
+    for i in 0..freeski.data.RUNS.len() {
+        let run = freeski.data.RUNS[i]
+        if was_named(i) { continue }
+        atlas_name(mut v, s, "run_name$i", run.name, freeski.data.RUN_POINTS[run.first..run.first + run.count], freeski.map.grade_ink(run.grade))
+    }
+    for i in 0..freeski.data.LIFTS.len() {
+        let lift = freeski.data.LIFTS[i]
+        atlas_name(mut v, s, "lift_name$i", lift.name, freeski.data.LIFT_POINTS[lift.first..lift.first + lift.count], rgb(0x4b2f7a))
+    }
+}
+
+fn was_named(i: u64) -> bool {
+    for k in 0..i { if freeski.data.RUNS[k].name == freeski.data.RUNS[i].name { return true } }
+    false
+}
+
+fn atlas(g: Game, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let s = Sheet.of(w, h)
+    let size = ui.Size { w, h }
+    if v.begin_memo("ground", (w.to_bits().to_u64() << 32) | h.to_bits().to_u64()) is .Some(m) {
+        v.stack("ground", ui.Box { h: .Fill }) { mut v => atlas_ground(g, mut v, s) }
+        v.end_memo(move m)
+    }
+    for i in 0..freeski.data.RUNS.len() {
+        let run = freeski.data.RUNS[i]
+        v.canvas("run$i", size) { mut c, _ =>
+            let points = freeski.data.RUN_POINTS[run.first..run.first + run.count]
+            atlas_line(mut c, s, points, 8.0, ui.Color.from_rgb(0xffffff, 0.85))
+            atlas_line(mut c, s, points, 5.0, freeski.map.grade_ink(run.grade))
+        }
+    }
+    v.canvas("marks", size) { mut c, _ =>
+        for lift in freeski.data.LIFTS {
+            atlas_line(mut c, s, freeski.data.LIFT_POINTS[lift.first..lift.first + lift.count], 2.5, rgb(0x4b2f7a))
+        }
+        for f in g.mountain.park {
+            let (x, y) = s.to(f.x, f.y)
+            dot(mut c, x, y, 3.5, rgb(if f.kind.is_rail() { 0xffffff } else { 0xff7a1a }))
+        }
+        if g.map_back is .Ride {
+            let (x, y) = s.to(g.ride.pos.x, g.ride.pos.y)
+            dot(mut c, x, y, 10.0, rgb(0xffffff))
+            dot(mut c, x, y, 7.0, rgb(0xff7a1a))
+        }
+    }
+    atlas_names(mut v, s)
+    if g.hover is .Some((x, y)) && freeski.terrain.inside(x, y) {
+        let (px, py) = s.to(x, y)
+        v.canvas("cross", size) { mut c, _ =>
+            let ring = ui.canvas.StrokeStyle { width: 3.0, ink: rgb(0x0d1b2e) }
+            c.arc(ui.canvas.Pt.new(px, py), 11.0, 0.0, std.f32.TAU, ring)
+        }
+        let place = if freeski.map.piste_at(x, y) is .Some((name, _)) { name } else if g.mountain.rock_at(x, y) > 0.4 { "Stup" } else { "Laussnø" }
+        let left = if px > w - 230.0 { px - 200.0 } else { px + 18.0 }
+        tag(mut v, "place", "$place  ·  ${g.mountain.height(x, y).to_u64()} moh  ·  ${g.mountain.steepness(x, y).to_u64()}°", 13.0, left, py + 12.0, rgb(0xffffff), rgb(0x0d1b2e))
+    }
+    let bar = v.style(ui.Style { pad: ui.Insets { top: 40.0, bottom: 20.0, left: 20.0, right: 20.0 } })
+    let box = chip(mut v)
+    let title = font(mut v, 24.0, rgb(0xffffff))
+    let body = font(mut v, 15.0, rgb(0xffffff))
+    v.col("bars", ui.Box { h: .Fill, style: bar }) { mut v =>
+        v.row("top", ui.Box { w: .Hug, style: box }) { mut v => v.text("title", "Sogn Skisenter", title) }
+        v.space()
+        v.row("bottom", ui.Box {}) { mut v =>
+            v.row("help", ui.Box { w: .Hug, style: box }) { mut v =>
+                v.text("hint", if g.map_back is .Ride { "Klikk for å starte der   ·   M eller Esc: hald fram" } else { "Klikk for å starte der   ·   M eller Esc: meny" }, body)
+            }
+            v.space()
+            legend(mut v, box, body)
+        }
+    }
+}
+
+fn dot(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color) {
+    c.arc(ui.canvas.Pt.new(x, y), r * 0.5, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: r, ink })
+}

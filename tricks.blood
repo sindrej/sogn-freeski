@@ -1,0 +1,84 @@
+/// Names and points for what the skier does in the air and on rails.
+namespace freeski.tricks
+
+pub const LINK_TIME: f32 = 7.0
+const MOST_LINKS: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum Landing { Clean, Fine, Sketchy }
+
+/// One finished jump.
+@derive(Copy, Eq, Show)
+pub struct Feat {
+    /// Half turns, whichever way.
+    pub halves: u64 = 0
+    /// Whole flips: positive backwards, negative forwards.
+    pub flips: i64 = 0
+    pub grab: freeski.ride.Grab = .None
+    pub from_switch: bool = false
+}
+
+pub fn Feat.plain(f: Feat) -> bool { f.halves == 0 && f.flips == 0 && f.grab is .None }
+
+pub fn Feat.turns(f: Feat) -> u64 { (if f.flips < 0 { -f.flips } else { f.flips }).to_u64() }
+
+pub fn Feat.name(f: Feat) -> str {
+    let name = if f.from_switch { "Switch " } else { "" }
+    let turns = f.turns()
+    if turns == 2 { name.push("Dobbel ") }
+    if turns > 2 { name.push("Trippel ") }
+    if turns > 0 && f.halves > 1 { name.push("Cork ") }
+    else if turns > 0 { name.push(if f.flips > 0 { "Bakflip " } else { "Frontflip " }) }
+    if f.halves > 0 { name.push("${f.halves * 180} ") }
+    name.push(freeski.ride.grab_name(f.grab))
+    if f.plain() { name.push("Hopp") }
+    name.trim()
+}
+
+pub fn Feat.points(f: Feat, air: f32, held: f32) -> u64 {
+    let turns = f.turns()
+    let base = (air * 80.0).to_u64() + f.halves * 100 + f.halves * f.halves * 35 + turns * 400 + turns * turns * 200
+    let both = if turns > 0 && f.halves > 1 { 250u64 } else { 0 }
+    let grab = if f.grab is .None { 0u64 } else { 120 + (std.f32.min(held, 2.0) * 220.0).to_u64() }
+    base + both + grab + if f.from_switch && !f.plain() { 120 } else { 0 }
+}
+
+/// Tricks landed in a row, and the latest ones, so that repeats pay less.
+pub struct Chain {
+    pub links: u64 = 0
+    pub left: f32 = 0.0
+    last: [Feat; 4] = [Feat {}, Feat {}, Feat {}, Feat {}]
+    next: u64 = 0
+}
+
+/// The multiplier in quarters: 4 is one times.
+pub fn Chain.quarters(c: Chain) -> u64 { if c.links > 1 { 3 + c.links } else { 4 } }
+
+pub fn Chain.wait(mut c: Chain, seconds: f32) {
+    if c.left <= 0.0 { return }
+    c.left -= seconds
+    if c.left <= 0.0 { c.stop() }
+}
+
+pub fn Chain.stop(mut c: Chain) {
+    c.links = 0
+    c.left = 0.0
+}
+
+/// Extends the chain by one trick.
+pub fn Chain.link(mut c: Chain) {
+    c.links = std.num.min(c.links + 1, MOST_LINKS)
+    c.left = LINK_TIME
+}
+
+/// Points after repeats, landing and chain are counted.
+pub fn Chain.score(mut c: Chain, f: Feat, points: u64, landing: Landing) -> u64 {
+    let seen: u64 = 0
+    for old in c.last { if old == f { seen += 1 } }
+    c.last[c.next % 4] = f
+    c.next += 1
+    if landing is .Sketchy { c.stop() } else if seen == 0 { c.link() } else { c.left = LINK_TIME }
+    let fresh = points / (seen + 1)
+    let judged = match landing { .Clean => fresh * 6 / 5, .Fine => fresh, .Sketchy => fresh / 2 }
+    judged * c.quarters() / 4
+}

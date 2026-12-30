@@ -1,0 +1,20 @@
+namespace freeski.park
+
+test "the park starts on groomed snow beside Banktrekket" {
+    let t = freeski.terrain.load()
+    let (x, y, _) = start()
+    assert t.groom_at(x, y) > 0.9
+    assert freeski.terrain.segment_distance(x, y, 3087.4, 1318.5, 2755.9, 1600.5) > 35.0
+}
+
+test "jumps raise the snow and nothing else does" {
+    let t = freeski.terrain.load()
+    for f in t.park {
+        if f.kind.is_rail() { continue }
+        let (x, y) = f.point(1.0, 0.0)
+        assert std.f32.abs(t.height(x, y) - t.ground(x, y) - f.kind.shape().rise) < 0.01
+        let (ax, ay) = f.point(1.0, 12.0)
+        assert t.height(ax, ay) == t.ground(ax, ay)
+    }
+    assert t.park.len() == 12
+}

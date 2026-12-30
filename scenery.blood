@@ -1,0 +1,277 @@
+/// What stands on the mountain, placed once when the game loads.
+namespace freeski.scenery
+
+const BUCKET: f32 = 60.0
+const BUCKETS: u64 = 60
+const TILE: f32 = 3600.0
+const MAST_GAP: f32 = 78.0
+const POLE_GAP: f32 = 34.0
+const POLE_SIDE: f32 = 19.0
+/// Trees stay this far from a lift line.
+const LIFT_CLEAR: f32 = 9.0
+const BASE_X: f32 = 3135.0
+const BASE_Y: f32 = 1190.0
+
+@derive(Copy)
+pub struct Tree { pub foot: freeski.space.V3, pub tall: f32, pub shade: f32, pub birch: bool }
+
+@derive(Copy)
+pub struct Pole { pub foot: freeski.space.V3, pub grade: freeski.data.Grade }
+
+/// A straight stretch of piste between two mapped points.
+@derive(Copy)
+pub struct Stretch { pub a: freeski.space.V3, pub b: freeski.space.V3 }
+
+/// Metres on the map from a point to the stretch.
+pub fn Stretch.distance(s: Stretch, x: f32, y: f32) -> f32 {
+    freeski.terrain.segment_distance(x, y, s.a.x, s.a.y, s.b.x, s.b.y)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Plain, Poma, TBar }
+
+pub fn kind_of(name: str) -> Kind {
+    if name == "Storetrekket" { .Poma } else if name == "Sognaheisen" { .TBar } else { .Plain }
+}
+
+/// A drag lift: the tops of its masts from the bottom station to the top.
+pub struct Lift { pub masts: Vec<freeski.space.V3>, pub bottom: freeski.space.V3, pub top: freeski.space.V3, pub kind: Kind }
+
+/// Metres along Storetrekket to each mast. All but 12 to 15 are peaks in the laser-scanned surface
+/// along the line; the forest hides those four, so they stand where the
+/// ropes clear the ground.
+const POMA_MASTS: [f32; 22] = [101.0, 177.0, 238.0, 278.0, 341.0, 371.0, 411.0, 449.0, 488.0, 576.0, 686.0, 832.0, 934.0, 1030.0, 1198.0, 1269.0, 1340.0, 1479.0, 1638.0, 1734.0, 1806.0, 1900.0]
+/// Metres along Sognaheisen to each mast, spaced as in a photo and with one on the crest at 844. The
+/// lift does not show in the scan.
+const TBAR_MASTS: [f32; 12] = [80.0, 161.0, 241.0, 322.0, 402.0, 483.0, 563.0, 643.0, 712.0, 778.0, 844.0, 965.0]
+const POMA_TALL: f32 = 7.0
+pub const POMA_GAUGE: f32 = 1.9
+const TBAR_TALL: f32 = 8.0
+pub const TBAR_GAUGE: f32 = 1.7
+const PLAIN_TALL: f32 = 8.5
+const GAUGE: f32 = 1.1
+const END_TALL: f32 = 4.2
+
+/// How far below the top of a mast the rope runs, uphill (side 1) and downhill (side -1).
+pub fn rope_drop(kind: Kind, side: f32) -> f32 {
+    match kind {
+        .Plain => 0.0
+        .Poma => if side > 0.0 { 1.7 } else { 1.1 }
+        .TBar => if side > 0.0 { -0.25 } else { 0.0 }
+    }
+}
+
+pub fn Lift.gauge(l: Lift) -> f32 { match l.kind { .Plain => GAUGE, .Poma => POMA_GAUGE, .TBar => TBAR_GAUGE } }
+
+/// From the middle of the line to the uphill rope, which is on the rider's left on lifts
+/// known from photos.
+pub fn Lift.across(l: Lift) -> freeski.space.V3 {
+    let right = l.top.sub(l.bottom).cross(freeski.space.v3(0.0, 0.0, 1.0)).unit()
+    right.times(if l.kind is .Plain { l.gauge() } else { -l.gauge() })
+}
+
+/// Where the uphill (side 1) or downhill (side -1) rope passes mast `i`.
+pub fn Lift.rope(l: Lift, i: u64, side: f32) -> freeski.space.V3 {
+    let level = l.masts[i].add(l.across().times(side))
+    if i == 0 || i + 1 == l.masts.len() { return level }
+    level.sub(freeski.space.v3(0.0, 0.0, rope_drop(l.kind, side)))
+}
+
+/// A point the fraction `f` along a rope that sags between two masts.
+pub fn sagging(a: freeski.space.V3, b: freeski.space.V3, f: f32) -> freeski.space.V3 {
+    let slack = b.sub(a).length() / MAST_GAP
+    a.toward(b, f).sub(freeski.space.v3(0.0, 0.0, 4.0 * std.f32.min(1.1 * slack * slack, 1.25) * f * (1.0 - f)))
+}
+
+pub struct Scenery {
+    /// Trees sorted by bucket; bucket `k` holds `starts[k]..starts[k + 1]`.
+    pub trees: Vec<Tree>
+    pub starts: Vec<u64>
+    pub poles: Vec<Pole>
+    pub stretches: Vec<Stretch>
+    pub lifts: Vec<Lift>
+    pub hut: freeski.space.V3
+    far: Vec<f32>
+}
+
+/// True where buildings and lift lines keep the forest away.
+pub fn clearing(x: f32, y: f32) -> bool {
+    if std.f32.hypot(x - BASE_X, y - BASE_Y) < 95.0 { return true }
+    for lift in freeski.data.LIFTS {
+        let (ax, ay) = freeski.data.LIFT_POINTS[lift.first]
+        let (bx, by) = freeski.data.LIFT_POINTS[lift.first + 1]
+        if freeski.terrain.segment_distance(x, y, ax, ay, bx, by) < LIFT_CLEAR { return true }
+    }
+    false
+}
+
+fn digit(c: u8) -> u64 {
+    if c <= '9' && c >= '0' { (c - '0').to_u64() }
+    else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 10 }
+    else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 36 }
+    else if c == '-' { 62 }
+    else { 63 }
+}
+
+pub fn load(t: freeski.terrain.Terrain) -> Scenery {
+    let far: Vec<f32> = Vec.with_capacity(freeski.horizon_data.SIDE * freeski.horizon_data.SIDE)
+    for r in 0..freeski.horizon_data.SIDE {
+        let row: view str = freeski.horizon_data.HEIGHTS[r]
+        for c in 0..freeski.horizon_data.SIDE {
+            far.push((digit(row.byte(c * 2)) * 64 + digit(row.byte(c * 2 + 1))).to_f32() * 0.5)
+        }
+    }
+    let (trees, starts) = plant(t)
+    let lifts: Vec<Lift> = []
+    for i in 0..t.tracks.len() {
+        let line = t.tracks[i]
+        let kind = kind_of(freeski.data.LIFTS[i].name)
+        lifts.push(match kind {
+            .Plain => raise(t, line, kind, PLAIN_TALL, even_spots(line.long))
+            .Poma => raise(t, line, kind, POMA_TALL, POMA_MASTS)
+            .TBar => raise(t, line, kind, TBAR_TALL, TBAR_MASTS)
+        })
+    }
+    Scenery {
+        trees: move trees
+        starts: move starts
+        poles: stake(t)
+        stretches: stretch(t)
+        hut: place_hut(t)
+        lifts: move lifts
+        far: move far
+    }
+}
+
+fn plant(t: freeski.terrain.Terrain) -> (Vec<Tree>, Vec<u64>) {
+    let found: Vec<Tree> = []
+    let counts: Vec<u64> = Vec.filled(BUCKETS * BUCKETS + 1, 0)
+    let last = freeski.terrain.tree_cell(TILE)
+    for j in 0..last {
+        for i in 0..last {
+            let .Some(tree) = t.tree(i, j) else { continue }
+            let birch = freeski.terrain.noise(i, j, 9) < std.f32.clamp((tree.foot.z - 560.0) / 260.0, 0.04, 0.8)
+            found.push(Tree { foot: tree.foot, tall: if birch { tree.tall * 0.75 } else { tree.tall }, shade: tree.shade, birch })
+            counts[bucket(tree.foot.x, tree.foot.y) + 1] += 1
+        }
+    }
+    for k in 1..counts.len() { counts[k] += counts[k - 1] }
+    let next = counts.clone()
+    let blank = Tree { foot: freeski.space.V3 {}, tall: 0.0, shade: 0.0, birch: false }
+    let sorted: Vec<Tree> = Vec.filled(found.len(), blank)
+    for tree in found {
+        let k = bucket(tree.foot.x, tree.foot.y)
+        sorted[next[k]] = tree
+        next[k] += 1
+    }
+    (move sorted, move counts)
+}
+
+fn bucket(x: f32, y: f32) -> u64 { column(y) * BUCKETS + column(x) }
+
+/// The bucket row or column holding a coordinate, clamped to the tile.
+pub fn column(v: f32) -> u64 { std.f32.clamp(v / BUCKET, 0.0, BUCKETS.to_f32() - 0.01).to_u64() }
+
+pub fn buckets_across() -> u64 { BUCKETS }
+
+pub fn bucket_size() -> f32 { BUCKET }
+
+/// Places for masts with equal gaps, leaving out the two stations.
+fn even_spots(long: f32) -> Vec<f32> {
+    let spans = std.f32.max(std.f32.round(long / MAST_GAP), 2.0)
+    let out: Vec<f32> = []
+    for i in 1..spans.to_u64() { out.push(long * i.to_f32() / spans) }
+    move out
+}
+
+/// A lift with masts at `spots` metres along its line.
+fn raise(t: freeski.terrain.Terrain, line: freeski.track.Track, kind: Kind, tall: f32, spots: [f32]) -> Lift {
+    let bottom = t.at(line.ax, line.ay)
+    let top = t.at(line.bx, line.by)
+    let masts: Vec<freeski.space.V3> = [bottom.add(freeski.space.v3(0.0, 0.0, END_TALL))]
+    for s in spots {
+        let f = s / line.long
+        let foot = t.at(line.ax + (line.bx - line.ax) * f, line.ay + (line.by - line.ay) * f)
+        masts.push(foot.add(freeski.space.v3(0.0, 0.0, tall)))
+    }
+    masts.push(top.add(freeski.space.v3(0.0, 0.0, END_TALL)))
+    Lift { masts: move masts, bottom, top, kind }
+}
+
+fn stretch(t: freeski.terrain.Terrain) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    for run in freeski.data.RUNS {
+        for i in 1..run.count {
+            let (ax, ay) = freeski.data.RUN_POINTS[run.first + i - 1]
+            let (bx, by) = freeski.data.RUN_POINTS[run.first + i]
+            out.push(Stretch { a: t.at(ax, ay), b: t.at(bx, by) })
+        }
+    }
+    move out
+}
+
+fn stake(t: freeski.terrain.Terrain) -> Vec<Pole> {
+    let out: Vec<Pole> = []
+    for run in freeski.data.RUNS {
+        let owed: f32 = 10.0
+        for i in 1..run.count {
+            let (ax, ay) = freeski.data.RUN_POINTS[run.first + i - 1]
+            let (bx, by) = freeski.data.RUN_POINTS[run.first + i]
+            let long = std.f32.hypot(bx - ax, by - ay)
+            if long < 0.1 { continue }
+            let (dx, dy) = ((bx - ax) / long, (by - ay) / long)
+            while owed < long {
+                for side in [-POLE_SIDE, POLE_SIDE] {
+                    let (x, y) = (ax + dx * owed + dy * side, ay + dy * owed - dx * side)
+                    if t.groom_at(x, y) < 0.8 { out.push(Pole { foot: t.at(x, y), grade: run.grade }) }
+                }
+                owed += POLE_GAP
+            }
+            owed -= long
+        }
+    }
+    move out
+}
+
+/// The Red Cross hut beside Sognaheisen. The trail map only shows roughly where it stands; the
+/// resort's webcam label puts it at 900 metres, so it goes where the lift passes that height.
+fn place_hut(t: freeski.terrain.Terrain) -> freeski.space.V3 {
+    let (ax, ay) = freeski.data.LIFT_POINTS[2]
+    let (bx, by) = freeski.data.LIFT_POINTS[3]
+    for i in 0..100u64 {
+        let f = i.to_f32() / 100.0
+        let (x, y) = (ax + (bx - ax) * f, ay + (by - ay) * f)
+        if t.height(x, y) >= 900.0 { return t.at(x - 42.0, y) }
+    }
+    t.at(bx - 42.0, by)
+}
+
+fn weights(t: f32) -> [f32; 4] {
+    let s = 1.0 - t
+    let (t2, t3) = (t * t, t * t * t)
+    [s * s * s / 6.0, (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0, (3.0 * t2 - 3.0 * t3 + 3.0 * t + 1.0) / 6.0, t3 / 6.0]
+}
+
+fn Scenery.far_height(s: Scenery, x: f32, y: f32) -> f32 {
+    let top = freeski.horizon_data.SIDE.to_f32() - 3.001
+    let u = std.f32.clamp((x - freeski.horizon_data.LEFT) / freeski.horizon_data.CELL - 0.5, 1.0, top)
+    let v = std.f32.clamp((y - freeski.horizon_data.LOW) / freeski.horizon_data.CELL - 0.5, 1.0, top)
+    let (i, j) = (u.to_u64(), v.to_u64())
+    let (wx, wy) = (weights(u - i.to_f32()), weights(v - j.to_f32()))
+    let sum: f32 = 0.0
+    for b in 0..4u64 {
+        let at = (j + b - 1) * freeski.horizon_data.SIDE + i - 1
+        sum += wy[b] * (s.far[at] * wx[0] + s.far[at + 1] * wx[1] + s.far[at + 2] * wx[2] + s.far[at + 3] * wx[3])
+    }
+    sum
+}
+
+/// Height anywhere: the detailed tile inside, blending to the coarse land around it.
+pub fn Scenery.height(s: Scenery, t: freeski.terrain.Terrain, x: f32, y: f32) -> f32 {
+    let inset = std.f32.min(std.f32.min(x, TILE - x), std.f32.min(y, TILE - y))
+    if inset >= 200.0 { return t.ground(x, y) }
+    if inset <= 20.0 { return s.far_height(x, y) }
+    let k = (inset - 20.0) / 180.0
+    let near = k * k * (3.0 - 2.0 * k)
+    t.ground(x, y) * near + s.far_height(x, y) * (1.0 - near)
+}

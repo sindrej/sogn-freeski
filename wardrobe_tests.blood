@@ -1,0 +1,73 @@
+namespace freeski
+
+/// The wardrobe drawn without a window, with a place to click.
+fn open_wardrobe(g: Game, w: f32, h: f32) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(64, w, h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(g, mut shell, ui.OutlineText {}, draw)
+    move scene
+}
+
+fn panel_key() -> ui.Id { ui.key("root").child("wardrobe").child("panel") }
+
+fn click(mut scene: ui.Scene<Msg>, mut g: Game, id: ui.Id) {
+    let assert .Some(at) = scene.rect_of(id)
+    let (x, y) = (at.x + at.w * 0.5, at.y + at.h * 0.5)
+    scene.input_with(mut g, ui.Input.Down { x, y }, draw, on)
+    scene.input_with(mut g, ui.Input.Up { x, y }, draw, on)
+}
+
+fn dressing() -> Game {
+    let g = Game.new()
+    g.screen = .Wardrobe
+    move g
+}
+
+test "clicking a swatch, skis and done does what it says" {
+    let g = dressing()
+    let scene = open_wardrobe(g, 1200.0, 750.0)
+    let choices = panel_key().child("choices")
+    click(mut scene, mut g, choices.child("part2").child("dye4"))
+    assert g.outfit.pants == freeski.look.CLOTHS[4].ink
+    click(mut scene, mut g, choices.child("skis1").child("ski5"))
+    assert g.outfit.skis == 5
+    click(mut scene, mut g, panel_key().child("actions").child("done"))
+    assert g.screen is .Menu
+}
+
+test "escape returns to the menu" {
+    let g = dressing()
+    let scene = open_wardrobe(g, 1200.0, 750.0)
+    scene.input_with(mut g, ui.Input.Key { key: .Escape }, draw, on)
+    assert g.screen is .Menu && !scene.quit
+}
+
+test "the wardrobe turns while open and stops ticking once closed" {
+    let g = dressing()
+    g.ticking = true
+    let before = g.turntable
+    g.last_ns = std.perf.now_ns() - 100000000
+    let cmds = on(mut g, .Tick, ui.Cmds.new())
+    assert g.turntable != before && cmds.len() == 1
+    g.screen = .Menu
+    let rest = on(mut g, .Tick, ui.Cmds.new())
+    assert !g.ticking && rest.is_empty()
+}
+
+fn fits(w: f32, h: f32) {
+    let g = dressing()
+    let scene = open_wardrobe(g, w, h)
+    let panel = panel_key()
+    for key in ["title", "choices", "actions"] {
+        let assert .Some(r) = scene.rect_of(panel.child(key))
+        assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= w && r.y + r.h <= h
+    }
+    let assert .Some(last) = scene.rect_of(panel.child("choices").child("part0").child("dye9"))
+    assert last.x + last.w <= w - PAD && last.w >= 16.0
+    assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+}
+
+test "the wardrobe fits the opening window" { fits(1200.0, 750.0) }
+
+test "the wardrobe fits a small window" { fits(900.0, 600.0) }

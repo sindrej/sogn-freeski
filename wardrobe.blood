@@ -1,0 +1,161 @@
+/// The wardrobe, where the player dresses the skier.
+namespace freeski
+
+const LABEL_W: f32 = 92.0
+const PAD: f32 = 20.0
+
+fn part_name(part: freeski.look.Part) -> str {
+    match part {
+        .Jacket => "Jakke"
+        .Accent => "Detaljar"
+        .Pants => "Bukse"
+        .Headwear => "Hovudplagg"
+        .Goggles => "Briller"
+        .Gloves => "Hanskar"
+        .Boots => "Støvlar"
+        .Skin => "Hud"
+    }
+}
+
+fn pattern_name(pattern: freeski.look.Pattern) -> str {
+    match pattern { .Solid => "Einsfarga", .Stripe => "Stripe", .TwoTone => "Todelt", .Sleeves => "Ermar" }
+}
+
+fn hat_name(hat: freeski.look.Hat) -> str { match hat { .Helmet => "Hjelm", .Beanie => "Lue" } }
+
+/// The skier on a round patch of snow, for a box of `w` by `h` points.
+pub fn portrait(g: Game, w: f32, h: f32) -> Vec<ui.engine.TriInst> {
+    let away = 3.6 * std.f32.max(1.0, 0.72 * h / std.f32.max(w, 1.0))
+    let m = freeski.mesh.Mesh.new(freeski.mesh.Camera.look(freeski.space.v3(0.0, -away, 1.55), freeski.space.v3(0.0, 0.0, 0.84), w, h))
+    let (middle, rim) = (rgb(0xf7faff), rgb(0xb9cde4))
+    for k in 0..32u64 {
+        let a = freeski.space.compass(k.to_f32() * std.f32.TAU / 32.0).times(1.25)
+        let b = freeski.space.compass((k + 1).to_f32() * std.f32.TAU / 32.0).times(1.25)
+        m.facet(freeski.space.v3(0.0, 0.0, -0.01), a, b, middle, rim, rim, 100.0)
+    }
+    let r = freeski.ride.Ride.new(g.mountain, 0.0, 0.0, g.turntable)
+    r.pos = freeski.space.V3 {}
+    r.crouch = 0.22
+    freeski.figure.paint(mut m, r, freeski.space.v3(0.0, 0.0, 1.0), g.outfit)
+    m.sorted()
+}
+
+pub fn wardrobe(g: Game, mut v: ui.View<Msg>) {
+    let (w, h) = (v.width(), v.height())
+    let panel_w = std.f32.clamp(w * 0.46, 420.0, 540.0)
+    let stage_w = std.f32.max(w - panel_w, 0.0)
+    let stage = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x12243c, 0.8)), clip_children: true })
+    let panel = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0d1b2e, 0.94)), pad: ui.Insets.all(PAD) })
+    v.row("wardrobe", ui.Box { h: .Fill }) { mut v =>
+        v.stack("stage", ui.Box { w: .Fixed(stage_w), h: .Fill, style: stage }) { mut v =>
+            let tris = portrait(g, stage_w, h)
+            v.tris(tris)
+        }
+        v.col("panel", ui.Box { w: .Fixed(panel_w), h: .Fill, gap: 12.0, style: panel }) { mut v =>
+            v.text("title", "Garderobe", font(mut v, 28.0, rgb(0xffffff)))
+            v.scroll("choices", ui.Box { h: .Fill, gap: 9.0 }) { mut v => choices(g.outfit, mut v, panel_w - PAD * 2.0) }
+            v.row("actions", ui.Box { gap: 10.0 }) { mut v =>
+                let calm = v.style(ui.Style { font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center), color: .Some(rgb(0xffffff)), bg: .Some(rgb(0x22395a)), hover_bg: .Some(rgb(0x2e4d78)), radius: 10.0, pad: ui.Insets.all(11.0) })
+                let done = v.style(ui.Style { font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center), color: .Some(rgb(0xffffff)), bg: .Some(rgb(0x1f7a8c)), hover_bg: .Some(rgb(0x2a93a8)), radius: 10.0, pad: ui.Insets.all(11.0) })
+                v.button_box("shuffle", "Tilfeldig", .Fill, .Hug, calm, .Dress(.Shuffle))
+                v.button_box("done", "Ferdig", .Fill, .Hug, done, .Menu)
+            }
+        }
+    }
+}
+
+/// Every choice, laid out for `room` points of width.
+fn choices(o: freeski.look.Outfit, mut v: ui.View<Msg>, room: f32) {
+    let label = font(mut v, 14.0, rgb(0xc9d6ea))
+    let size = std.f32.min((room - LABEL_W - 6.0 * 10.0) / 10.0, 30.0)
+    for k in 0..freeski.look.PARTS.len() {
+        let part = freeski.look.PARTS[k]
+        v.row("part$k", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("name", part_name(part), .Fixed(LABEL_W), .Hug, label)
+            for i in 0..freeski.look.dye_count(part) { swatch(mut v, "dye$i", part, i, o, size) }
+        }
+    }
+    v.row("hats", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("name", "Type", .Fixed(LABEL_W), .Hug, label)
+        for i in 0..freeski.look.HATS.len() {
+            let hat = freeski.look.HATS[i]
+            option(mut v, "hat$i", hat_name(hat), hat == o.hat, .Dress(.Wear(hat)))
+        }
+    }
+    v.row("patterns", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("name", "Mønster", .Fixed(LABEL_W), .Hug, label)
+        for i in 0..freeski.look.PATTERNS.len() {
+            let pattern = freeski.look.PATTERNS[i]
+            option(mut v, "pattern$i", pattern_name(pattern), pattern == o.pattern, .Dress(.Cut(pattern)))
+        }
+    }
+    for line in 0..2u64 {
+        v.row("skis$line", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("name", if line == 0 { "Ski" } else { "" }, .Fixed(LABEL_W), .Hug, label)
+            for i in line * 3..line * 3 + 3 { option(mut v, "ski$i", freeski.look.SKIS[i].name, i == o.skis, .Dress(.Skis(i))) }
+        }
+    }
+    let ski = freeski.look.SKIS[o.skis]
+    v.row("kind", ui.Box { gap: 6.0 }) { mut v =>
+        v.spacer("indent", .Fixed(LABEL_W), .Fixed(1.0))
+        v.text("text", "${ski.name}: ${ski.kind}", font(mut v, 14.0, rgb(0xffffff)))
+    }
+    let track = room - LABEL_W * 2.0 - 24.0
+    bar(mut v, "glide", "Fart", (ski.gear.glide - 0.85) / 0.4, track, label)
+    bar(mut v, "turn", "Sving", (ski.gear.turn - 0.75) / 0.45, track, label)
+    bar(mut v, "pop", "Hopp", (ski.gear.pop - 0.75) / 0.55, track, label)
+    bar(mut v, "powder", "Laussnø", (ski.gear.powder - 0.4) / 1.9, track, label)
+}
+
+/// Dark or light, whichever is easier to see on `ink`.
+fn contrast(ink: u32) -> ui.Color {
+    let c = rgb(ink)
+    if c.r * 0.21 + c.g * 0.72 + c.b * 0.07 > 0.25 { rgb(0x0d1b2e) } else { rgb(0xffffff) }
+}
+
+fn swatch(mut v: ui.View<Msg>, key: str, part: freeski.look.Part, i: u64, o: freeski.look.Outfit, size: f32) {
+    let ink = freeski.look.dye_ink(part, i)
+    let chosen = o.ink(part) == ink
+    let look = v.style(ui.Style {
+        bg: .Some(rgb(ink))
+        hover_bg: .Some(rgb(ink))
+        border: .Some(if chosen { rgb(0xffffff) } else { ui.Color.from_rgb(0xffffff, 0.18) })
+        hover_border: .Some(rgb(0xffffff))
+        border_w: if chosen { 3.0 } else { 1.0 }
+        color: .Some(contrast(ink))
+        font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center)
+        radius: 7.0
+        pad: ui.Insets.zero()
+    })
+    v.button_box(key, if chosen { "✓" } else { "" }, .Fixed(size), .Fixed(size), look, .Dress(.Paint { part, ink }))
+    v.describe_label("${part_name(part)}: ${freeski.look.dye_name(part, i)}")
+    v.describe_radio(chosen)
+}
+
+fn option(mut v: ui.View<Msg>, key: str, label: str, chosen: bool, move msg: Msg) {
+    let look = v.style(ui.Style {
+        bg: .Some(rgb(if chosen { 0x1f7a8c } else { 0x22395a }))
+        hover_bg: .Some(rgb(if chosen { 0x2a93a8 } else { 0x2e4d78 }))
+        border: .Some(if chosen { rgb(0xffffff) } else { ui.Color.from_rgb(0xffffff, 0.0) })
+        border_w: 2.0
+        color: .Some(rgb(0xffffff))
+        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+        radius: 8.0
+        pad: ui.Insets { left: 2.0, top: 6.0, right: 2.0, bottom: 6.0 }
+    })
+    v.button_box(key, label, .Fill, .Hug, look, msg)
+    v.describe_radio(chosen)
+}
+
+fn bar(mut v: ui.View<Msg>, key: str, label: str, share: f32, track: f32, style: ui.StyleId) {
+    let part = std.f32.clamp(share, 0.04, 1.0)
+    let empty = v.style(ui.Style { bg: .Some(rgb(0x22395a)), radius: 4.0 })
+    let full = v.style(ui.Style { bg: .Some(rgb(0xffd23f)), radius: 4.0 })
+    v.row(key, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.spacer("indent", .Fixed(LABEL_W), .Fixed(1.0))
+        v.text_box("name", label, .Fixed(LABEL_W * 0.75), .Hug, style)
+        v.stack("track", ui.Box { w: .Fixed(track), h: .Fixed(8.0), style: empty }) { mut v =>
+            v.rect("fill", ui.Box { w: .Fixed(track * part), h: .Fixed(8.0), style: full })
+        }
+    }
+}

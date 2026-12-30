@@ -1,0 +1,39 @@
+/// Three-dimensional vectors: x east, y north, z up, in metres.
+namespace freeski.space
+
+@derive(Copy, Eq, Show)
+pub struct V3 { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+
+pub fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+
+pub fn V3.add(a: V3, b: V3) -> V3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn V3.sub(a: V3, b: V3) -> V3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn V3.times(a: V3, k: f32) -> V3 { v3(a.x * k, a.y * k, a.z * k) }
+pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn V3.length(a: V3) -> f32 { a.dot(a).sqrt() }
+
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+/// The unit vector along `a`, or `a` itself when it has no length.
+pub fn V3.unit(a: V3) -> V3 {
+    let l = a.length()
+    if l > 0.000001 { a.times(1.0 / l) } else { a }
+}
+
+pub fn V3.toward(a: V3, b: V3, t: f32) -> V3 { a.add(b.sub(a).times(t)) }
+
+/// The horizontal unit vector for a heading in radians, clockwise from north.
+pub fn compass(heading: f32) -> V3 {
+    let (s, c) = std.f32.sin_cos(heading)
+    v3(s, c, 0.0)
+}
+
+/// `angle` wrapped to the range from -pi to pi.
+pub fn wrap(angle: f32) -> f32 { angle - std.f32.TAU * std.f32.floor((angle + std.f32.PI) / std.f32.TAU) }
+
+test "wrap keeps angles within half a turn" {
+    assert std.f32.abs(wrap(std.f32.TAU + 0.5) - 0.5) < 0.0001
+    assert std.f32.abs(wrap(-std.f32.TAU - 0.5) + 0.5) < 0.0001
+}
