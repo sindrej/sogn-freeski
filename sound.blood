@@ -1,0 +1,89 @@
+/// Listens to the ride and keeps the speaker supplied with its sounds.
+namespace freeski.sound
+
+/// Speed square into the snow, in metres a second, that sounds as hard as it can.
+const HARDEST: f32 = 9.0
+/// Speed square into the snow too gentle to hear.
+const SOFTEST: f32 = 0.4
+
+/// What impacts are judged against: the ride when it was last heard.
+@derive(Copy)
+struct Moment { time: f32, vel: freeski.space.V3, airborne: bool, grinding: bool, crashed: bool }
+
+pub struct Player {
+    synth: freeski.synth.Synth = freeski.synth.Synth.new(0x5a0e)
+    before: Option<Moment> = .None
+    /// What was heard last, which fades out when the game stops.
+    last: freeski.synth.Cue = freeski.synth.Cue {}
+    samples: Vec<f32> = []
+    opened: bool = false
+}
+
+/// What the skier hears now, apart from impacts.
+pub fn cue(t: freeski.terrain.Terrain, r: freeski.ride.Ride, c: freeski.ride.Controls) -> freeski.synth.Cue {
+    freeski.synth.Cue {
+        speed: r.speed()
+        loose: 1.0 - t.groom_at(r.pos.x, r.pos.y)
+        rock: t.rock_at(r.pos.x, r.pos.y)
+        skid: std.f32.abs(std.f32.sin(r.skid))
+        lean: r.lean
+        tuck: c.tuck
+        airborne: r.airborne
+        grinding: r.grinding
+        tumbling: r.crash_left > 0.0
+    }
+}
+
+/// Sounds the impacts since the ride was last heard, if there is a device to play them.
+fn Player.notice(mut p: Player, t: freeski.terrain.Terrain, r: freeski.ride.Ride, playing: bool) {
+    let now = Moment { time: r.time, vel: r.vel, airborne: r.airborne, grinding: r.grinding, crashed: r.crash_left > 0.0 }
+    let before = p.before
+    p.before = .Some(now)
+    let .Some(old) = before else { return }
+    if !playing || now.time < old.time { return }
+    let n = t.normal(r.pos.x, r.pos.y)
+    if now.crashed && !old.crashed { p.synth.hit(.Thump, 1.0); return }
+    if now.grinding && !old.grinding { p.synth.hit(.Clang, 0.8) }
+    if now.airborne && !old.airborne { p.synth.hit(.Pop, 0.2 + 0.25 * now.vel.sub(old.vel).dot(n)) }
+    if old.airborne && !now.airborne && !now.crashed {
+        p.synth.hit(.Thump, (-old.vel.dot(n) - SOFTEST) / (HARDEST - SOFTEST))
+    }
+}
+
+/// Adds sound until the speaker has enough; fades out when the game is not being played.
+pub fn Player.follow(mut p: Player, g: freeski.Game) needs { freeski.speaker.Speaker } {
+    let heard = g.sound && g.screen is .Ride && !g.finished && freeski.speaker.Speaker.in_front()
+    if heard && !p.opened {
+        p.opened = true
+        freeski.speaker.Speaker.open()
+    }
+    let playing = freeski.speaker.Speaker.playing()
+    p.notice(g.mountain, g.ride, heard && playing)
+    if !playing { return }
+    if !heard { p.fade_out(); return }
+    p.synth.set_open(true)
+    let queued = freeski.speaker.Speaker.queued()
+    if queued >= freeski.speaker.LEAD { return }
+    p.play(cue(g.mountain, g.ride, g.controls), (freeski.speaker.LEAD - queued) / freeski.synth.BLOCK)
+}
+
+/// Writes the whole fade at once, as the game may not run again before it is over.
+fn Player.fade_out(mut p: Player) needs { freeski.speaker.Speaker } {
+    p.synth.set_open(false)
+    let last = p.last
+    if !p.synth.silent() { p.play(last, freeski.synth.FADE_BLOCKS) }
+}
+
+fn Player.play(mut p: Player, cue: freeski.synth.Cue, blocks: u64) needs { freeski.speaker.Speaker } {
+    p.last = cue
+    p.samples.clear()
+    p.synth.render(cue, blocks, mut p.samples)
+    freeski.speaker.Speaker.write(p.samples)
+}
+
+/// Fades out and lets go of the device.
+pub fn Player.finish(mut p: Player) needs { freeski.speaker.Speaker } {
+    if !p.opened { return }
+    p.fade_out()
+    freeski.speaker.Speaker.close()
+}

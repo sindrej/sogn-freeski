@@ -1,15 +1,30 @@
 /// Freeski: ride the real mountain at Sogn Skisenter.
 namespace freeski
 
+struct Session { game: Game, player: freeski.sound.Player = freeski.sound.Player {} }
+
+/// Handles one message, stores what the player changed and keeps the sound going.
+fn Session.take(mut s: Session, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Fs, freeski.speaker.Speaker } {
+    let (outfit, sound) = (s.game.outfit, s.game.sound)
+    let next = on(mut s.game, msg, move cmds)
+    if s.game.outfit != outfit { let _ = freeski.save.store(s.game.outfit) }
+    if s.game.sound != sound { let _ = freeski.save.store_sound(s.game.sound) }
+    s.player.follow(s.game)
+    move next
+}
+
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host } {
-        let g = Game.new()
-        g.outfit = freeski.save.load()
-        ui.run("Sogn Freeski", 1200.0, 750.0, move g, draw, { mut g, move msg, move cmds =>
-            let before = g.outfit
-            let next = on(mut g, msg, move cmds)
-            if g.outfit != before { let _ = freeski.save.store(g.outfit) }
-            move next
-        })
+    provide { ui.WindowHost, std.sys.Host, freeski.speaker.Native, freeski.speaker.Speaker.Live } {
+        let game = Game.new()
+        game.outfit = freeski.save.load()
+        game.sound = freeski.save.load_sound()
+        let s = Session { game: move game }
+        let window = ui.Window.open(1200.0, 750.0, "Sogn Freeski", .Dark, ui.SurfaceMode.Standard {})
+        if !window.is_open() { return 2 }
+        let scene = ui.Scene.new<Msg>(1200.0, 750.0)
+        window.run_with(mut scene, mut s, 16, { s, mut v => draw(s.game, mut v) }, { mut s, move msg, move cmds => s.take(msg, move cmds) })
+        window.close()
+        s.player.finish()
+        0
     }
 }

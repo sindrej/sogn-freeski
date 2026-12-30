@@ -22,6 +22,7 @@ pub enum Msg {
     Hold { pedal: Pedal, down: bool }
     ReleaseAll
     ToggleMap
+    ToggleSound
     /// The pointer is over these metres on the full map.
     Hover { x: f32, y: f32 }
     DropAt { x: f32, y: f32 }
@@ -51,6 +52,8 @@ pub struct Game {
     pub ride: freeski.ride.Ride
     pub controls: freeski.ride.Controls = freeski.ride.Controls {}
     pub outfit: freeski.look.Outfit = freeski.look.Outfit {}
+    /// Whether the player wants sound.
+    pub sound: bool = true
     pub eye: freeski.space.V3
     pub target: freeski.space.V3
     chase: Chase = Chase {}
@@ -261,6 +264,7 @@ pub fn on(mut g: Game, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .Hold { pedal, down } => g.hold(pedal, down)
         .ReleaseAll => g.controls = freeski.ride.Controls {}
         .ToggleMap => toggle_map(mut g, mut cmds)
+        .ToggleSound => g.sound = !g.sound
         .Hover { x, y } => if g.screen is .Map { g.hover = .Some((x, y)) }
         .DropAt { x, y } => if g.screen is .Map && freeski.terrain.inside(x, y) {
             g.drop_at(x, y)

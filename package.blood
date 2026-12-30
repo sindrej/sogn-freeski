@@ -2,5 +2,19 @@ Package {
     name: "freeski"
     version: "0.1.0"
     entry: "freeski.main"
-    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "audio", source: .Blood },
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["freeski_speaker_*"]
+        common: Link { c_sources: ["native/speaker.c"], include_dirs: ["native"], c_flags: ["-std=c23", "-Wall", "-Wextra"] }
+        macos: Link {
+            c_sources: ["native/speaker_mac.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "AudioToolbox", "CoreAudio"]
+        }
+        linux: Link { c_sources: ["native/speaker_none.c"] }
+        windows: Link { c_sources: ["native/speaker_win.c"], libs: ["ole32", "avrt", "user32"] }
+    } }
 }
