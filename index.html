@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="nn">
+<head><base href="game-a2502acb1edbf5b9/">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Sogn Freeski</title>
+<meta name="theme-color" content="#0d1b2e">
+<meta name="robots" content="noindex">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Sogn Freeski">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<style>
+html, body, #canvas { margin: 0; padding: 0; border: 0; }
+html, body { height: 100%; background: #0d1b2e; overflow: hidden; overscroll-behavior: none; touch-action: none; }
+* { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+#canvas { display: block; outline: none; }
+#edges { position: fixed; visibility: hidden; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+#cover {
+	position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+	padding: 24px; background: linear-gradient(#0d1b2e 55%, #16304f); color: #fff; text-align: center;
+	font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; transition: opacity .35s;
+}
+#cover.gone { opacity: 0; pointer-events: none; }
+#cover img { width: 84px; height: 84px; border-radius: 19px; }
+#cover h1 { margin: 0; font-size: 28px; font-weight: 700; }
+#cover p { margin: 0; max-width: 34em; color: #c9d6ea; }
+#track { width: min(320px, 70vw); height: 10px; border-radius: 5px; background: #22395a; overflow: hidden; }
+#bar { width: 100%; height: 100%; border-radius: 5px; background: #ffd23f; transform: translateX(-100%); transition: transform .5s ease-out; }
+#again { border: 0; border-radius: 10px; padding: 14px 30px; background: #d9822b; color: #fff; font: inherit; font-weight: 600; }
+#ask { position: fixed; inset: 0; display: flex; justify-content: center; align-items: flex-start; background: #0d1b2eb3; font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+#ask[hidden] { display: none; }
+#ask form {
+	display: flex; flex-wrap: wrap; gap: 10px; width: min(460px, calc(100vw - 110px)); margin-top: calc(12px + env(safe-area-inset-top));
+	padding: 14px; border-radius: 16px; background: #0d1b2e; color: #fff;
+}
+#ask label { flex: 1 0 100%; }
+#ask input {
+	flex: 1 1 130px; min-width: 0; box-sizing: border-box; padding: 10px 12px; border: 2px solid #3a5580; border-radius: 10px; background: #0b1626; color: #fff;
+	font: inherit; -webkit-user-select: text; user-select: text;
+}
+#ask button { border: 0; border-radius: 10px; padding: 11px 18px; background: #22395a; color: #fff; font: inherit; font-weight: 600; }
+#ask button[type="submit"] { background: #d9822b; }
+#cover.stopped #track, #cover:not(.stopped) #again { display: none; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="edges"></div>
+<div id="cover">
+	<img src="icon-192.png" alt="">
+	<h1>Sogn Freeski</h1>
+	<div id="track" role="progressbar" aria-label="Lastar"><div id="bar"></div></div>
+	<p id="words" role="status">Hentar spelet …</p>
+	<button id="again" type="button">Prøv på nytt</button>
+	<noscript><p>Spelet treng JavaScript. Slå det på i nettlesaren, og last sida på nytt.</p></noscript>
+</div>
+<div id="ask" hidden>
+	<form autocomplete="off">
+		<label for="answer"></label>
+		<input id="answer" type="text" enterkeyhint="done" autocapitalize="words" autocomplete="off" spellcheck="false">
+		<button type="submit">OK</button>
+		<button type="button">Avbryt</button>
+	</form>
+</div>
+<script src="index.js"></script>
+<script>
+"use strict";
+// The page around the game: loading screen, edges of the screen, full screen and leaving. scripts/page.gd calls `gamePage`.
+const gamePage = (() => {
+	// The share of the loading bar that the download fills; the game fills the rest while it builds the mountain.
+	const DOWNLOAD = 0.55;
+	const find = (id) => document.getElementById(id);
+	const cover = find("cover");
+	const edges = find("edges");
+	const leaving = [];
+	let started = false;
+	let awake = null;
+
+	function fill(part, words) {
+		find("bar").style.transform = `translateX(${(Math.min(part, 1) - 1) * 100}%)`;
+		find("track").setAttribute("aria-valuenow", Math.round(part * 100));
+		if (find("words").textContent !== words) {
+			find("words").textContent = words;
+		}
+	}
+
+	function stop(words) {
+		cover.classList.remove("gone");
+		cover.classList.add("stopped");
+		find("words").textContent = words;
+	}
+
+	// Lift rides take minutes without a touch. The lock ends whenever the page is hidden, and iPhones may want a touch first.
+	async function stayAwake() {
+		if (!started || awake || document.hidden || !navigator.wakeLock) {
+			return;
+		}
+		awake = navigator.wakeLock.request("screen");
+		try {
+			(await awake).addEventListener("release", () => { awake = null; });
+		} catch {
+			awake = null;
+		}
+	}
+
+	// Records lie in the browser's storage, which it may clear when space is short. Some browsers ask the player about it, so it
+	// waits for the first press in the game.
+	function keepRecords() {
+		if (started) {
+			window.removeEventListener("pointerup", keepRecords, true);
+			window.removeEventListener("keyup", keepRecords, true);
+			navigator.storage?.persist?.().catch(() => {});
+		}
+	}
+
+	// Asks for a few words in a box of the page's own: the engine has no keyboard on phones, and a prompt would end full screen.
+	const asking = find("ask");
+	const answer = find("answer");
+	let answered = null;
+
+	function ask(what, now, longest, then) {
+		asking.querySelector("label").textContent = what;
+		answer.value = now;
+		answer.maxLength = longest;
+		answered = then;
+		asking.hidden = false;
+		answer.focus();
+		answer.select();
+	}
+
+	function endAsking() {
+		asking.hidden = true;
+		answer.blur();
+		find("canvas").focus();
+	}
+
+	asking.addEventListener("submit", (event) => {
+		event.preventDefault();
+		endAsking();
+		answered(answer.value);
+	});
+	asking.querySelector('button[type="button"]').addEventListener("click", endAsking);
+
+	function leave() {
+		leaving.forEach((call) => call());
+	}
+
+	find("again").addEventListener("click", () => location.reload());
+	document.addEventListener("visibilitychange", () => document.hidden ? leave() : stayAwake());
+	for (const kind of ["pointerup", "keyup"]) {
+		window.addEventListener(kind, stayAwake, true);
+		window.addEventListener(kind, keepRecords, true);
+	}
+	window.addEventListener("pagehide", leave);
+	window.addEventListener("blur", leave);
+	// iPhones zoom by pinch and double tap whatever the page asks for, and other phones open menus on a long press.
+	for (const kind of ["contextmenu", "selectstart", "dragstart", "gesturestart", "dblclick"]) {
+		document.addEventListener(kind, (event) => event.preventDefault());
+	}
+	document.addEventListener("touchmove", (event) => event.cancelable && event.preventDefault(), { passive: false });
+	// A phone short of memory may take the graphics away while the game is hidden, and the engine cannot get them back.
+	find("canvas").addEventListener("webglcontextlost", () => stop("Telefonen trong minnet til noko anna, så spelet stoppa."));
+
+	return {
+		stop,
+		download: (part) => fill(part * DOWNLOAD, part < 1 ? "Hentar spelet …" : "Startar …"),
+		loading(part) {
+			if (part < 1) {
+				fill(DOWNLOAD + part * (1 - DOWNLOAD), "Byggjer fjellet …");
+			} else if (!started) {
+				started = true;
+				fill(1, "Klar!");
+				cover.classList.add("gone");
+				stayAwake();
+				keepWhole();
+			}
+		},
+		edges() {
+			const style = getComputedStyle(edges);
+			const side = (name) => parseFloat(style.getPropertyValue(`padding-${name}`)) || 0;
+			return { left: side("left"), top: side("top"), right: side("right"), bottom: side("bottom") };
+		},
+		canFillScreen: () => Boolean(document.fullscreenEnabled),
+		fillsScreen: () => Boolean(document.fullscreenElement) || matchMedia("(display-mode: fullscreen), (display-mode: standalone)").matches,
+		fillScreen(on) {
+			if (!on) {
+				document.exitFullscreen().catch(() => {});
+				return;
+			}
+			document.documentElement.requestFullscreen({ navigationUI: "hide" })
+				.then(() => screen.orientation.lock("landscape"))
+				.catch(() => {});
+		},
+		ask,
+		onLeft: (call) => leaving.push(call),
+	};
+})();
+window.gamePage = gamePage;
+
+// Has the service worker fetch what is missing for a start without a network, now that the game has what it needs.
+function keepWhole() {
+	const workers = navigator.serviceWorker;
+	const tell = () => workers.controller?.postMessage("started");
+	if (workers) {
+		tell();
+		workers.addEventListener("controllerchange", tell);
+	}
+}
+
+// Puts the service worker in charge before the game is fetched, so that what is downloaded the first time is kept as well.
+async function keepGame() {
+	const workers = navigator.serviceWorker;
+	if (!workers) {
+		return;
+	}
+	const inCharge = workers.controller ? null : new Promise((done) => workers.addEventListener("controllerchange", done, { once: true }));
+	const registered = workers.register(new URL("service.js", location.href)).then(() => inCharge, () => {});
+	if (!inCharge) {
+		return;
+	}
+	await Promise.race([registered, new Promise((done) => setTimeout(done, 1500))]);
+	if (workers.controller) {
+		// These came before the worker did; the browser still has them.
+		for (const file of ["index.html", "index.js", "manifest.json", "icon-192.png"]) {
+			fetch(file, { cache: "force-cache" }).catch(() => {});
+		}
+	}
+}
+
+(() => {
+	const canDraw = Boolean(document.createElement("canvas").getContext("webgl2"));
+	if (typeof WebAssembly !== "object" || !canDraw || Engine.getMissingFeatures({ threads: false }).length > 0) {
+		gamePage.stop("Nettlesaren din manglar noko spelet treng for å teikne fjellet (WebGL 2). Oppdater nettlesaren, eller prøv ein annan, til dømes ein ny Chrome, Firefox eller Safari.");
+		return;
+	}
+	keepGame().then(() => new Engine({"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":10745952,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4}).startGame({
+		onProgress: (got, all) => all > 0 && gamePage.download(got / all),
+	})).catch((error) => {
+		console.error(error);
+		gamePage.stop(navigator.onLine ? "Noko gjekk gale då spelet skulle starte." : "Du er ikkje på nett, og spelet er ikkje lagra på telefonen enno.");
+	});
+})();
+</script>
+</body>
+</html>
+
